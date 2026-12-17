@@ -199,6 +199,13 @@ func (s *Server) Login(c *gin.Context) {
 		return
 	}
 	if !ok {
+		s.recordAudit(c, auditEntry{
+			UserID:    user.ID,
+			EventType: "login.failed",
+			Status:    "failed",
+			Method:    "password",
+			Detail:    "invalid_password",
+		})
 		errx.Fail(c, errx.ErrLoginFailed)
 		return
 	}
@@ -226,10 +233,10 @@ func (s *Server) Login(c *gin.Context) {
 		return
 	}
 
-	s.issueLoginSession(c, user.ID)
+	s.issueLoginSession(c, user.ID, "password")
 }
 
-func (s *Server) issueLoginSession(c *gin.Context, userID int32) {
+func (s *Server) issueLoginSession(c *gin.Context, userID int32, method string) {
 	token, err := s.Sessions.Create(
 		c.Request.Context(),
 		map[string]any{"user": sessionUser{UserID: userID}},
@@ -240,6 +247,12 @@ func (s *Server) issueLoginSession(c *gin.Context, userID int32) {
 		return
 	}
 
+	s.recordAudit(c, auditEntry{
+		UserID:    userID,
+		EventType: "login.success",
+		Status:    "success",
+		Method:    method,
+	})
 	http.SetCookie(c.Writer, s.buildSessionCookie(token, sessionExpiresSeconds))
 	errx.OK(c, gin.H{})
 }
@@ -260,9 +273,21 @@ func (s *Server) Logout(c *gin.Context) {
 		return
 	}
 
+	var u sessionUser
+	hasUser, _ := sess.Get("user", &u)
+
 	if err := s.Sessions.Destroy(c.Request.Context(), ck.Value); err != nil {
 		errx.Fail(c, errx.UnexpectedError(err))
 		return
+	}
+
+	if hasUser && u.UserID > 0 {
+		s.recordAudit(c, auditEntry{
+			UserID:    u.UserID,
+			EventType: "logout",
+			Status:    "success",
+			Method:    "session",
+		})
 	}
 
 	// MaxAge: -1 makes Go's http.SetCookie emit `Max-Age=0`, matching Rust's logout cookie.
@@ -279,7 +304,7 @@ func (s *Server) buildSessionCookie(value string, maxAge int) *http.Cookie {
 		MaxAge:   maxAge,
 		HttpOnly: true,
 		Secure:   s.Cfg.FrontendSecure,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: http.SameSiteLaxMode,
 	}
 }
 

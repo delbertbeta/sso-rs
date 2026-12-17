@@ -28,7 +28,7 @@ type Image struct {
 type Application struct {
 	ID           string    `gorm:"column:id;primaryKey"`
 	Name         string    `gorm:"column:name;not null"`
-	IconID       string    `gorm:"column:icon_id;not null"`
+	IconID       *string   `gorm:"column:icon_id"`
 	Description  *string   `gorm:"column:description"`
 	HomepageURL  string    `gorm:"column:homepage_url;not null"`
 	CreatorID    int32     `gorm:"column:creator_id;not null"`
@@ -123,6 +123,34 @@ type UserPasskey struct {
 	BackupState    bool       `gorm:"column:backup_state;not null"`
 	LastUsedAt     *time.Time `gorm:"column:last_used_at"`
 	CreatedAt      time.Time  `gorm:"column:created_at;not null"`
+}
+
+type UserAPIKey struct {
+	ID         int32      `gorm:"column:id;primaryKey;autoIncrement"`
+	UserID     int32      `gorm:"column:user_id;not null"`
+	Name       string     `gorm:"column:name;not null"`
+	AccessKey  string     `gorm:"column:access_key;uniqueIndex;not null"`
+	SecretHash string     `gorm:"column:secret_hash;not null"`
+	Scopes     string     `gorm:"column:scopes;not null"`
+	ExpiresAt  *time.Time `gorm:"column:expires_at"`
+	LastUsedAt *time.Time `gorm:"column:last_used_at"`
+	RevokedAt  *time.Time `gorm:"column:revoked_at"`
+	CreatedAt  time.Time  `gorm:"column:created_at;not null"`
+	UpdatedAt  time.Time  `gorm:"column:updated_at;not null"`
+}
+
+type UserAuditLog struct {
+	ID        int64     `gorm:"column:id;primaryKey;autoIncrement"`
+	UserID    int32     `gorm:"column:user_id;not null"`
+	EventType string    `gorm:"column:event_type;not null"`
+	Status    string    `gorm:"column:status;not null"`
+	Method    string    `gorm:"column:method;not null"`
+	AppID     *string   `gorm:"column:app_id"`
+	AppName   *string   `gorm:"column:app_name"`
+	IP        string    `gorm:"column:ip;not null"`
+	UserAgent string    `gorm:"column:user_agent;not null"`
+	Detail    *string   `gorm:"column:detail"`
+	CreatedAt time.Time `gorm:"column:created_at;not null"`
 }
 
 type SeaQLMigration struct {

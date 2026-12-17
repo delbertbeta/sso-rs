@@ -238,5 +238,11 @@ func (s *Server) PatchUserPassword(c *gin.Context) {
 		return
 	}
 
+	s.recordAudit(c, auditEntry{
+		UserID:    userID,
+		EventType: "password.change",
+		Status:    "success",
+		Method:    "session",
+	})
 	errx.OK(c, gin.H{"msg": "ok"})
 }

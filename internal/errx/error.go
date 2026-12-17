@@ -46,6 +46,8 @@ var (
 	ErrMFANotEnabled            = &AppError{HTTPStatus: http.StatusBadRequest, Code: 116, Message: "2FA is not enabled"}
 	ErrPasskeyFailed            = &AppError{HTTPStatus: http.StatusBadRequest, Code: 117, Message: "Passkey verification failed"}
 	ErrInvalidPassword          = &AppError{HTTPStatus: http.StatusBadRequest, Code: 118, Message: "Current password is incorrect"}
+	ErrInvalidAPIKey            = &AppError{HTTPStatus: http.StatusUnauthorized, Code: 119, Message: "Invalid or expired API key"}
+	ErrInsufficientScope        = &AppError{HTTPStatus: http.StatusForbidden, Code: 120, Message: "Insufficient API key scope"}
 	ErrPermissionDenied         = &AppError{HTTPStatus: http.StatusForbidden, Code: 403, Message: "Permission Denied"}
 )
 

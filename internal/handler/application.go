@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -122,7 +123,7 @@ func (s *Server) PostApplication(c *gin.Context) {
 	app := model.Application{
 		ID:           uuid.NewString(),
 		Name:         *params.Name,
-		IconID:       *params.IconID,
+		IconID:       params.IconID,
 		Description:  params.Description,
 		HomepageURL:  *params.HomepageURL,
 		RedirectURIs: string(redirectURIsJSON),
@@ -378,4 +379,66 @@ func (s *Server) CreateApplicationSecret(c *gin.Context) {
 			CreatedAt: sec.CreatedAt.UTC().Format(naiveDateTimeLayout),
 		},
 	})
+}
+
+func (s *Server) DeleteApplication(c *gin.Context) {
+	userID := currentUserID(c)
+	appID := c.Param("application_id")
+
+	var app model.Application
+	err := s.DB.Where("id = ?", appID).First(&app).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		errx.Fail(c, errx.ErrNotFound)
+		return
+	}
+	if err != nil {
+		errx.Fail(c, errx.DatabaseError(err))
+		return
+	}
+	if app.CreatorID != userID {
+		errx.Fail(c, errx.ErrPermissionDenied)
+		return
+	}
+
+	if err := s.DB.Delete(&app).Error; err != nil {
+		errx.Fail(c, errx.DatabaseError(err))
+		return
+	}
+	errx.OK(c, gin.H{})
+}
+
+func (s *Server) DeleteApplicationSecret(c *gin.Context) {
+	userID := currentUserID(c)
+	appID := c.Param("application_id")
+	secretID, err := strconv.Atoi(c.Param("secret_id"))
+	if err != nil || secretID <= 0 {
+		errx.Fail(c, errx.ErrNotFound)
+		return
+	}
+
+	var app model.Application
+	err = s.DB.Where("id = ?", appID).First(&app).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		errx.Fail(c, errx.ErrNotFound)
+		return
+	}
+	if err != nil {
+		errx.Fail(c, errx.DatabaseError(err))
+		return
+	}
+	if app.CreatorID != userID {
+		errx.Fail(c, errx.ErrPermissionDenied)
+		return
+	}
+
+	res := s.DB.Where("id = ? AND app_id = ?", secretID, appID).Delete(&model.ApplicationSecret{})
+	if res.Error != nil {
+		errx.Fail(c, errx.DatabaseError(res.Error))
+		return
+	}
+	if res.RowsAffected == 0 {
+		errx.Fail(c, errx.ErrNotFound)
+		return
+	}
+	errx.OK(c, gin.H{})
 }

@@ -99,6 +99,7 @@ func TestFreshDBMigrations(t *testing.T) {
 		"m20220807_132032_create_applications",
 		"m20250831_000001_add_oidc_tables",
 		"m20261217_000001_add_mfa_and_oidc_enhancements",
+		"m20261217_000002_add_api_keys_and_audit_log",
 	}
 	if len(migs) != len(want) {
 		t.Fatalf("migrations count=%d want=%d: %+v", len(migs), len(want), migs)

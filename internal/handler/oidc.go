@@ -185,6 +185,15 @@ func (s *Server) OIDCAuthorize(c *gin.Context) {
 			c.String(http.StatusInternalServerError, "server_error")
 			return
 		}
+		s.recordAudit(c, auditEntry{
+			UserID:    userID,
+			EventType: "oidc.authorize",
+			Status:    "success",
+			Method:    "oidc_silent",
+			AppID:     app.ID,
+			AppName:   app.Name,
+			Detail:    strings.Join(requestedScopes, " "),
+		})
 		c.Redirect(http.StatusFound, redirectTo)
 		return
 	}
@@ -225,6 +234,15 @@ func (s *Server) OIDCAuthorizeConfirm(c *gin.Context) {
 		return
 	}
 
+	s.recordAudit(c, auditEntry{
+		UserID:    userID,
+		EventType: "oidc.authorize",
+		Status:    "success",
+		Method:    "oidc_consent",
+		AppID:     app.ID,
+		AppName:   app.Name,
+		Detail:    strings.Join(normalizeScopeList(in.Scope), " "),
+	})
 	errx.OK(c, gin.H{"redirect_to": redirectTo})
 }
 

@@ -296,6 +296,12 @@ func (s *Server) ConfirmTOTP(c *gin.Context) {
 		return
 	}
 
+	s.recordAudit(c, auditEntry{
+		UserID:    userID,
+		EventType: "mfa.totp_enable",
+		Status:    "success",
+		Method:    "session",
+	})
 	errx.OK(c, gin.H{"recovery_codes": plainCodes})
 }
 
@@ -349,6 +355,12 @@ func (s *Server) RegenerateRecoveryCodes(c *gin.Context) {
 		return
 	}
 
+	s.recordAudit(c, auditEntry{
+		UserID:    userID,
+		EventType: "mfa.recovery_regenerate",
+		Status:    "success",
+		Method:    "session",
+	})
 	errx.OK(c, gin.H{"recovery_codes": plainCodes})
 }
 
@@ -396,6 +408,12 @@ func (s *Server) DisableTOTP(c *gin.Context) {
 		return
 	}
 
+	s.recordAudit(c, auditEntry{
+		UserID:    userID,
+		EventType: "mfa.totp_disable",
+		Status:    "success",
+		Method:    "session",
+	})
 	errx.OK(c, gin.H{"msg": "ok"})
 }
 
@@ -538,6 +556,13 @@ func (s *Server) FinishPasskeyRegister(c *gin.Context) {
 		return
 	}
 
+	s.recordAudit(c, auditEntry{
+		UserID:    userID,
+		EventType: "mfa.passkey_add",
+		Status:    "success",
+		Method:    "session",
+		Detail:    rec.Name,
+	})
 	errx.OK(c, gin.H{
 		"passkey": passkeyItem{
 			ID:        rec.ID,
@@ -564,6 +589,12 @@ func (s *Server) DeletePasskey(c *gin.Context) {
 		errx.Fail(c, errx.ErrNotFound)
 		return
 	}
+	s.recordAudit(c, auditEntry{
+		UserID:    userID,
+		EventType: "mfa.passkey_delete",
+		Status:    "success",
+		Method:    "session",
+	})
 	errx.OK(c, gin.H{"msg": "ok"})
 }
 
@@ -602,6 +633,7 @@ func (s *Server) LoginVerifyTOTP(c *gin.Context) {
 		return
 	}
 
+	loginMethod := "password+totp"
 	verified := crypto.ValidateTOTP(params.Code, rec.Secret)
 	if !verified {
 		hash := crypto.HashRecoveryCode(params.Code)
@@ -613,10 +645,20 @@ func (s *Server) LoginVerifyTOTP(c *gin.Context) {
 			errx.Fail(c, errx.DatabaseError(res.Error))
 			return
 		}
-		verified = res.RowsAffected > 0
+		if res.RowsAffected > 0 {
+			verified = true
+			loginMethod = "password+recovery_code"
+		}
 	}
 
 	if !verified {
+		s.recordAudit(c, auditEntry{
+			UserID:    challenge.UserID,
+			EventType: "login.failed",
+			Status:    "failed",
+			Method:    "password+totp",
+			Detail:    "invalid_2fa_code",
+		})
 		challenge.Attempts++
 		if challenge.Attempts >= mfaMaxAttempts {
 			_ = s.Sessions.Destroy(c.Request.Context(), params.MFAToken)
@@ -630,7 +672,7 @@ func (s *Server) LoginVerifyTOTP(c *gin.Context) {
 	}
 
 	_ = s.Sessions.Destroy(c.Request.Context(), params.MFAToken)
-	s.issueLoginSession(c, challenge.UserID)
+	s.issueLoginSession(c, challenge.UserID, loginMethod)
 }
 
 type mfaPasskeyBeginParams struct {
@@ -734,6 +776,13 @@ func (s *Server) Login2FAPasskeyFinish(c *gin.Context) {
 
 	cred, err := s.WebAuthn.ValidateLogin(waUser, sessData, parsed)
 	if err != nil {
+		s.recordAudit(c, auditEntry{
+			UserID:    userID,
+			EventType: "login.failed",
+			Status:    "failed",
+			Method:    "password+passkey",
+			Detail:    "passkey_verification_failed",
+		})
 		errx.Fail(c, errx.ErrPasskeyFailed)
 		return
 	}
@@ -743,7 +792,7 @@ func (s *Server) Login2FAPasskeyFinish(c *gin.Context) {
 	if mfaToken != "" {
 		_ = s.Sessions.Destroy(c.Request.Context(), mfaToken)
 	}
-	s.issueLoginSession(c, userID)
+	s.issueLoginSession(c, userID, "password+passkey")
 }
 
 // --- Passwordless Discoverable Passkey Login ---
@@ -814,13 +863,22 @@ func (s *Server) PasskeyLoginFinish(c *gin.Context) {
 		return s.loadWebAuthnUser(pk.UserID)
 	}, sessData, parsed)
 	if err != nil {
+		if matchedUserID > 0 {
+			s.recordAudit(c, auditEntry{
+				UserID:    matchedUserID,
+				EventType: "login.failed",
+				Status:    "failed",
+				Method:    "passkey",
+				Detail:    "passkey_verification_failed",
+			})
+		}
 		errx.Fail(c, errx.ErrPasskeyFailed)
 		return
 	}
 
 	s.updatePasskeyUsage(cred)
 	_ = s.Sessions.Destroy(c.Request.Context(), params.ChallengeToken)
-	s.issueLoginSession(c, matchedUserID)
+	s.issueLoginSession(c, matchedUserID, "passkey")
 }
 
 func (s *Server) updatePasskeyUsage(cred *webauthn.Credential) {

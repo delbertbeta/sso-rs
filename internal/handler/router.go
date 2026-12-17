@@ -54,7 +54,7 @@ func NewRouter(s *Server) *gin.Engine {
 	frontendCORS := cors.New(cors.Config{
 		AllowOrigins:     []string{s.Cfg.FrontendOrigin},
 		AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodDelete},
-		AllowHeaders:     []string{"Authorization", "Accept", "Content-Type"},
+		AllowHeaders:     []string{"Authorization", "Accept", "Content-Type", "X-Access-Key", "X-Secret-Key"},
 		AllowCredentials: true,
 	})
 	r.Use(func(c *gin.Context) {
@@ -105,6 +105,14 @@ func NewRouter(s *Server) *gin.Engine {
 		authed.POST("/user/mfa/passkey/register/finish", s.FinishPasskeyRegister)
 		authed.DELETE("/user/mfa/passkey/:id", s.DeletePasskey)
 
+		// Authorized apps, activity log & personal API keys
+		authed.GET("/user/grants", s.GetUserGrants)
+		authed.DELETE("/user/grants/:app_id", s.RevokeUserGrant)
+		authed.GET("/user/activity", s.GetUserActivity)
+		authed.GET("/user/api-keys", s.GetUserAPIKeys)
+		authed.POST("/user/api-keys", s.CreateUserAPIKey)
+		authed.DELETE("/user/api-keys/:id", s.RevokeUserAPIKey)
+
 		// OIDC consent confirmation & public client metadata
 		authed.GET("/oidc/client/:client_id", s.GetOIDCClient)
 		authed.POST("/oidc/authorize", s.OIDCAuthorizeConfirm)
@@ -116,8 +124,24 @@ func NewRouter(s *Server) *gin.Engine {
 		authed.GET("/application", s.GetApplications)
 		authed.GET("/application/:application_id", s.GetApplication)
 		authed.PATCH("/application/:application_id", s.PatchApplication)
+		authed.DELETE("/application/:application_id", s.DeleteApplication)
 		authed.GET("/application/:application_id/secrets", s.GetApplicationSecrets)
 		authed.POST("/application/:application_id/secrets", s.CreateApplicationSecret)
+		authed.DELETE("/application/:application_id/secrets/:secret_id", s.DeleteApplicationSecret)
+	}
+
+	// Programmatic OpenAPI (AK/SK authenticated)
+	r.GET("/openapi/v1/openapi.json", s.OpenAPISpec)
+	openAPI := r.Group("/openapi/v1")
+	{
+		openAPI.GET("/applications", s.requireAPIKey(apiScopeAppsRead), s.OpenAPIListApplications)
+		openAPI.POST("/applications", s.requireAPIKey(apiScopeAppsWrite), s.OpenAPICreateApplication)
+		openAPI.GET("/applications/:application_id", s.requireAPIKey(apiScopeAppsRead), s.GetApplication)
+		openAPI.PATCH("/applications/:application_id", s.requireAPIKey(apiScopeAppsWrite), s.OpenAPIPatchApplication)
+		openAPI.DELETE("/applications/:application_id", s.requireAPIKey(apiScopeAppsWrite), s.DeleteApplication)
+		openAPI.GET("/applications/:application_id/secrets", s.requireAPIKey(apiScopeAppsRead), s.GetApplicationSecrets)
+		openAPI.POST("/applications/:application_id/secrets", s.requireAPIKey(apiScopeAppsWrite), s.CreateApplicationSecret)
+		openAPI.DELETE("/applications/:application_id/secrets/:secret_id", s.requireAPIKey(apiScopeAppsWrite), s.DeleteApplicationSecret)
 	}
 
 	return r
