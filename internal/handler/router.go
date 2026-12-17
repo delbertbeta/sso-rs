@@ -143,6 +143,8 @@ func NewRouter(s *Server) *gin.Engine {
 			openAPI.GET("/applications/:application_id/secrets", s.requireAPIKey(apiScopeAppsRead), s.GetApplicationSecrets)
 			openAPI.POST("/applications/:application_id/secrets", s.requireAPIKey(apiScopeAppsWrite), s.CreateApplicationSecret)
 			openAPI.DELETE("/applications/:application_id/secrets/:secret_id", s.requireAPIKey(apiScopeAppsWrite), s.DeleteApplicationSecret)
+			openAPI.POST("/images", s.requireAPIKey(apiScopeAppsWrite), s.PostImage)
+			openAPI.PATCH("/images/:image_id", s.requireAPIKey(apiScopeAppsWrite), s.PatchImage)
 		}
 	}
 

@@ -655,6 +655,12 @@ func (s *Server) OpenAPISpec(c *gin.Context) {
 			"/api/openapi/v1/applications/{application_id}/secrets/{secret_id}": gin.H{
 				"delete": gin.H{"summary": "Delete a client secret (scope: apps:write)", "operationId": "deleteApplicationSecret"},
 			},
+			"/api/openapi/v1/images": gin.H{
+				"post": gin.H{"summary": "Request a presigned upload URL for an app icon image (scope: apps:write)", "operationId": "createImageUpload"},
+			},
+			"/api/openapi/v1/images/{image_id}": gin.H{
+				"patch": gin.H{"summary": "Confirm an uploaded icon image (scope: apps:write)", "operationId": "confirmImageUpload"},
+			},
 		},
 	})
 }
