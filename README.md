@@ -1,6 +1,6 @@
 # sso-rs
 
-An implement of SSO (OpenID Connect Provider) in Rust.
+An implementation of SSO (OpenID Connect Provider) in Go (migrated from Rust with 100% API, gRPC, DB, and Redis Session compatibility).
 
 ---
 
@@ -8,11 +8,11 @@ An implement of SSO (OpenID Connect Provider) in Rust.
 
 This service depends on:
 
-- MySQL
+- MySQL / MariaDB
 - Redis
-- An S3-compatible object storage service
+- An S3-compatible object storage service (e.g. Cloudflare R2 / AWS S3)
 
-The HTTP server listens on `3000` and the RPC server listens on `2999`.
+The HTTP server listens on `3000` and the gRPC server listens on `2999`.
 
 ### 1. Prepare `.env`
 
@@ -24,10 +24,10 @@ REDIS_URL=redis://default:password@redis-host:6379/1
 FRONT_END_URL=https://sso.example.com
 SESSION_COOKIE_KEY=delbertbeta-s-sso
 
-# Optional. If set, cookies are treated as production cookies.
+# Optional. Presence enables release mode and runs pending SQL migrations on startup.
 PROD=1
 
-# Optional. Defaults to: sso_rs=debug,tower_http=trace
+# Optional. Defaults to: info
 RUST_LOG=info
 
 BUCKET_REGION=auto
@@ -35,7 +35,7 @@ BUCKET_NAME=sso-static
 BUCKET_SECRET_ID=replace-me
 BUCKET_SECRET_KEY=replace-me
 BUCKET_ENDPOINT=https://example.r2.cloudflarestorage.com
-CDN_BASE_URL=https://static.example.com
+CDN_BASE_URL=https://static.example.com/
 ```
 
 ### 2. Run with Docker Hub image
@@ -55,8 +55,8 @@ docker run -d \
 ### 3. Build and run locally
 
 ```bash
-cargo build --release
-./target/release/sso-rs
+go build -o sso-rs ./cmd/server
+./sso-rs
 ```
 
 ### 4. Build Docker image locally
@@ -77,15 +77,9 @@ docker run -d \
 
 - `FRONT_END_URL` must be a valid public URL. The service derives the cookie root domain from it.
 - `SESSION_COOKIE_KEY` defaults to `delbertbeta-s-sso` when omitted.
-- `PROD` is treated as a boolean flag by presence. Any non-empty value enables production mode.
+- `PROD` is treated as a boolean flag by presence. Any value enables production mode and automatic SQL migrations (tracking versions in `seaql_migrations`).
 - `BUCKET_*` and `CDN_BASE_URL` are required because image upload paths depend on them.
-- The container does not start MySQL or Redis for you. Point the `.env` values at external services.
-- The Docker image now builds the Rust binary inside the container, so it no longer depends on the host machine's glibc version.
-
-#### Development code snippets
-
-- Generate entity
-
-```
-sea-orm-cli generate entity -l -o ./entity/src --with-serde both
-```
+- Regenerate gRPC protobuf stubs after editing `proto/user.proto`:
+  ```bash
+  ./scripts/gen-proto.sh
+  ```
