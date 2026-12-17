@@ -1,27 +1,18 @@
-FROM rust:bookworm AS builder
+FROM golang:1.27-alpine AS builder
 WORKDIR /app
 
-RUN rustup component add rustfmt
+COPY go.mod go.sum ./
+RUN go mod download
 
-RUN apt-get -o Acquire::ForceIPv4=true update \
- && apt-get install -y --no-install-recommends pkg-config libssl-dev protobuf-compiler \
- && rm -rf /var/lib/apt/lists/*
+COPY cmd ./cmd
+COPY internal ./internal
 
-COPY Cargo.toml Cargo.lock ./
-COPY entity ./entity
-COPY migration ./migration
-COPY volo-gen ./volo-gen
-COPY qcloud ./qcloud
-COPY src ./src
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /sso-rs ./cmd/server
 
-RUN cargo build --release
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata
 
-FROM debian:bookworm-slim
-RUN apt-get -o Acquire::ForceIPv4=true update \
- && apt-get install -y --no-install-recommends ca-certificates openssl \
- && rm -rf /var/lib/apt/lists/*
-
-COPY --from=builder /app/target/release/sso-rs /sso-rs
+COPY --from=builder /sso-rs /sso-rs
 
 EXPOSE 3000
 EXPOSE 2999

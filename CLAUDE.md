@@ -1,112 +1,73 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to coding agents working in this repository.
 
 ## Common Commands
 
 - **Build the project**:
   ```bash
-  cargo build          # Debug build
-  cargo build --release # Release build (for production)
+  go build -o sso-rs ./cmd/server
   ```
 - **Run the application**:
   ```bash
-  cargo run            # Runs both HTTP (port 3000) and gRPC (port 2999) servers
+  go run ./cmd/server            # Runs HTTP (port 3000) and gRPC (port 2999)
   ```
 - **Run tests**:
   ```bash
-  cargo test           # Run all tests
-  cargo test --package qcloud  # Run tests for specific package
+  go test ./...                  # Unit + golden-vector tests
+  SSO_E2E=1 go test -v ./internal/handler -run TestFullE2EAgainstStaging
   ```
-- **Database operations**:
+- **Regenerate gRPC protobufs** (from `proto/user.proto`):
   ```bash
-  # Run migrations (requires sea-orm-cli: `cargo install sea-orm-cli`)
-  sea-orm-cli migrate up
-
-  # Generate database entities from schema
-  sea-orm-cli generate entity -l -o ./entity/src --with-serde both
-
-  # Alternative migration runner (built-in)
-  cargo run --bin migration  # From migration directory
+  ./scripts/gen-proto.sh
   ```
-- **Docker operations**:
+- **Docker build**:
   ```bash
-  docker build -t sso-rs .  # Build Docker image
-  # The Dockerfile builds the release binary in a multi-stage image build
+  docker build -t sso-rs .
   ```
 
 ## Required Environment Variables
 
-Create a `.env` file in the root directory with:
+Create a `.env` file in the root directory:
 ```env
-DATABASE_URL=mysql://user:password@localhost/database_name
-REDIS_URL=redis://localhost:6379
-RUST_LOG=info  # or debug for development
+DATABASE_URL=mysql://user:password@host:3306/database_name
+REDIS_URL=redis://default:password@host:6379/1
+FRONT_END_URL=https://sso.example.com
+BUCKET_REGION=auto
+BUCKET_NAME=sso-static
+BUCKET_SECRET_ID=...
+BUCKET_SECRET_KEY=...
+BUCKET_ENDPOINT=https://example.r2.cloudflarestorage.com
+CDN_BASE_URL=https://static.example.com/
 ```
 
-Additional environment variables for production:
-- `FRONTEND_URL`: Frontend application URL for CORS
-- `CDN_URL`: CDN endpoint for static assets
+Optional environment variables:
+- `PROD`: Presence enables release mode and automatic SQL migrations on startup.
+- `SESSION_COOKIE_KEY`: Defaults to `delbertbeta-s-sso`.
+- `DISABLE_USER_REGISTRATION`: Set `1` or `true` to disable registration.
+- `RUST_LOG`: Optional log level (`debug`, `info`, `warn`, `error`).
 
 ## Architecture Overview
 
-This is a production-ready SSO (Single Sign-On) provider implementing OpenID Connect 1.0, built as a Cargo workspace in Rust.
+SSO (OpenID Connect 1.0) service written in Go (migrated 1:1 from Rust `sso-rs`), serving HTTP on `:3000` and gRPC (`sso.rs.UserService`) on `:2999`.
 
-### Workspace Structure
-- **`sso-rs` (root crate)**: Main application with Axum web server (port 3000) and Volo gRPC server (port 2999)
-- **`entity`**: SeaORM database models with serde serialization
-- **`migration`**: Database migrations managed by sea-orm-cli
-- **`volo-gen`**: Auto-generated gRPC code from protobuf definitions
-- **`qcloud`**: Tencent Cloud integration module (optional)
-
-### Core Technologies
-- **Web Framework**: Axum with async/await, tower-http for CORS and tracing
-- **Database**: MySQL with SeaORM and SQLx driver
-- **Session Store**: Redis with async-session
-- **Authentication**: PBKDF2 password hashing, RSA key pairs for JWT signing
-- **File Storage**: S3-compatible storage (AWS S3 or Cloudflare R2)
-- **gRPC**: Volo framework for internal microservice communication
-- **OIDC**: Full OpenID Connect implementation with authorization code flow
-
-### Application Structure
-```
-src/
-├── extractor/     # Request extractors for authentication
-├── model/        # Business logic and data structures
-├── route/
-│   ├── api/      # REST API endpoints (auth, user, oidc, application, etc.)
-│   └── mod.rs    # Route definitions and middleware
-├── rpc/          # gRPC service implementations
-├── storage/      # Database, session, and S3 abstractions
-└── util.rs       # Utility functions
+### Package Layout
+```text
+cmd/server/main.go             # Entry point (HTTP + gRPC + graceful shutdown)
+proto/user.proto               # Protobuf IDL (sso.rs.UserService)
+scripts/gen-proto.sh           # Docker-backed protoc generation script
+internal/
+├── config/                    # Env & DSN parsing (supports '@' in passwords, eTLD+1 root domain)
+├── crypto/                    # PBKDF2-HMAC-SHA256 (600k iters), 1024-bit login RSA, OIDC RS256/JWK
+├── errx/                      # Business error codes (100-112, 403, 500-504) & response helpers
+├── handler/                   # Gin router, CORS, session auth middleware, all REST + OIDC handlers
+├── model/                     # GORM entities (singular table names matching SeaORM schema)
+├── rpc/                       # gRPC UserService implementation + generated pb/
+├── session/                   # Redis session store (100% compatible with Rust async-session 3.0 BLAKE3 format)
+└── storage/                   # MySQL/GORM, S3/R2 client, embedded SQL migrations (seaql_migrations)
 ```
 
-### API Endpoints (see api.md for full documentation)
-- **Authentication**: `/api/auth/{register,login,logout}`
-- **User Management**: `/api/user` (GET, PATCH)
-- **OIDC Provider**: `/api/oidc/authorize`, token endpoints, discovery
-- **Applications**: CRUD operations with secrets management
-- **Crypto**: RSA key endpoint (`/api/crypto/rsa`)
-- **Images**: Upload and update with S3 storage
-
-### Database Schema
-Key entities:
-- `users` - User accounts with PBKDF2 hashed passwords
-- `applications` - OAuth2/OIDC client applications
-- `secrets` - Application secrets with rotation support
-- `images` - User profile images stored in S3
-- `sessions` - Redis-based session management
-- OIDC tables for authorization codes, tokens, and consents
-
-### Development Workflow
-1. Set up MySQL and Redis instances
-2. Create `.env` file with connection strings
-3. Run database migrations: `sea-orm-cli migrate up`
-4. Start development: `cargo run`
-5. Access API at http://localhost:3000, gRPC at localhost:2999
-
-### Docker Deployment
-- Multi-stage Dockerfile builds on Debian bookworm and runs on Debian bookworm-slim
-- Exposes both HTTP (3000) and gRPC (2999) ports
-- CI/CD via GitHub Actions builds and publishes to Docker Hub
-- Local host toolchain is not required for `docker build`
+### Compatibility Guarantees
+- **Passwords**: PBKDF2-HMAC-SHA256 (600,000 iterations, 32-byte key, unpadded Base64 salt & hash), byte-for-byte compatible with legacy Rust `pbkdf2 0.12`.
+- **Sessions**: Cookie -> `base64(blake3(base64_decode(cookie)))` Redis key + `async-session 3.0` JSON format.
+- **Migrations**: Embedded SQL migrations in `internal/storage/migrations/` reuse `seaql_migrations` table and skip previously applied SeaORM versions.

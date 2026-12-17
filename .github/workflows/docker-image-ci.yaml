@@ -2,7 +2,7 @@ name: Docker Image CI
 
 on:
   push:
-    branches: [ master ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -24,7 +24,7 @@ jobs:
       - name: Determine Docker tag
         id: image_tag
         run: |
-          if [ "${GITHUB_REF_NAME}" = "master" ]; then
+          if [ "${GITHUB_REF_NAME}" = "main" ]; then
             {
               echo "tags<<EOF"
               echo "${{ secrets.DOCKERHUB_USERNAME }}/sso-rs:main"
