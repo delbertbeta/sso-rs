@@ -130,18 +130,20 @@ func NewRouter(s *Server) *gin.Engine {
 		authed.DELETE("/application/:application_id/secrets/:secret_id", s.DeleteApplicationSecret)
 	}
 
-	// Programmatic OpenAPI (AK/SK authenticated)
-	r.GET("/openapi/v1/openapi.json", s.OpenAPISpec)
-	openAPI := r.Group("/openapi/v1")
-	{
-		openAPI.GET("/applications", s.requireAPIKey(apiScopeAppsRead), s.OpenAPIListApplications)
-		openAPI.POST("/applications", s.requireAPIKey(apiScopeAppsWrite), s.OpenAPICreateApplication)
-		openAPI.GET("/applications/:application_id", s.requireAPIKey(apiScopeAppsRead), s.GetApplication)
-		openAPI.PATCH("/applications/:application_id", s.requireAPIKey(apiScopeAppsWrite), s.OpenAPIPatchApplication)
-		openAPI.DELETE("/applications/:application_id", s.requireAPIKey(apiScopeAppsWrite), s.DeleteApplication)
-		openAPI.GET("/applications/:application_id/secrets", s.requireAPIKey(apiScopeAppsRead), s.GetApplicationSecrets)
-		openAPI.POST("/applications/:application_id/secrets", s.requireAPIKey(apiScopeAppsWrite), s.CreateApplicationSecret)
-		openAPI.DELETE("/applications/:application_id/secrets/:secret_id", s.requireAPIKey(apiScopeAppsWrite), s.DeleteApplicationSecret)
+	// Programmatic OpenAPI (AK/SK authenticated) — mounted under /api/openapi/v1 so existing /api/* reverse proxy forwards it
+	for _, prefix := range []string{"/api/openapi/v1", "/openapi/v1"} {
+		r.GET(prefix+"/openapi.json", s.OpenAPISpec)
+		openAPI := r.Group(prefix)
+		{
+			openAPI.GET("/applications", s.requireAPIKey(apiScopeAppsRead), s.OpenAPIListApplications)
+			openAPI.POST("/applications", s.requireAPIKey(apiScopeAppsWrite), s.OpenAPICreateApplication)
+			openAPI.GET("/applications/:application_id", s.requireAPIKey(apiScopeAppsRead), s.GetApplication)
+			openAPI.PATCH("/applications/:application_id", s.requireAPIKey(apiScopeAppsWrite), s.OpenAPIPatchApplication)
+			openAPI.DELETE("/applications/:application_id", s.requireAPIKey(apiScopeAppsWrite), s.DeleteApplication)
+			openAPI.GET("/applications/:application_id/secrets", s.requireAPIKey(apiScopeAppsRead), s.GetApplicationSecrets)
+			openAPI.POST("/applications/:application_id/secrets", s.requireAPIKey(apiScopeAppsWrite), s.CreateApplicationSecret)
+			openAPI.DELETE("/applications/:application_id/secrets/:secret_id", s.requireAPIKey(apiScopeAppsWrite), s.DeleteApplicationSecret)
+		}
 	}
 
 	return r

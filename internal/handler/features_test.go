@@ -91,7 +91,7 @@ func TestOpenAPISpecEndpoint(t *testing.T) {
 	r := NewRouter(srv)
 
 	w := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/openapi/v1/openapi.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/openapi/v1/openapi.json", nil)
 	req.Host = "sso.example.com"
 	r.ServeHTTP(w, req)
 
@@ -106,8 +106,8 @@ func TestOpenAPISpecEndpoint(t *testing.T) {
 		t.Fatalf("unexpected openapi version: %v", doc["openapi"])
 	}
 	paths, ok := doc["paths"].(map[string]any)
-	if !ok || paths["/openapi/v1/applications"] == nil {
-		t.Fatalf("missing /openapi/v1/applications in spec")
+	if !ok || paths["/api/openapi/v1/applications"] == nil {
+		t.Fatalf("missing /api/openapi/v1/applications in spec")
 	}
 }
 

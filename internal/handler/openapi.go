@@ -614,7 +614,7 @@ func (s *Server) OpenAPISpec(c *gin.Context) {
 			{"accessKeyHeader": []string{}, "secretKeyHeader": []string{}},
 		},
 		"paths": gin.H{
-			"/openapi/v1/applications": gin.H{
+			"/api/openapi/v1/applications": gin.H{
 				"get": gin.H{
 					"summary":     "List applications (scope: apps:read)",
 					"operationId": "listApplications",
@@ -643,16 +643,16 @@ func (s *Server) OpenAPISpec(c *gin.Context) {
 					},
 				},
 			},
-			"/openapi/v1/applications/{application_id}": gin.H{
+			"/api/openapi/v1/applications/{application_id}": gin.H{
 				"get":    gin.H{"summary": "Get application details and masked secrets (scope: apps:read)", "operationId": "getApplication"},
 				"patch":  gin.H{"summary": "Partially update application fields (scope: apps:write)", "operationId": "patchApplication"},
 				"delete": gin.H{"summary": "Delete an application and its secrets/grants (scope: apps:write)", "operationId": "deleteApplication"},
 			},
-			"/openapi/v1/applications/{application_id}/secrets": gin.H{
+			"/api/openapi/v1/applications/{application_id}/secrets": gin.H{
 				"get":  gin.H{"summary": "List masked client secrets (scope: apps:read)", "operationId": "listApplicationSecrets"},
 				"post": gin.H{"summary": "Create a new client secret (returns plaintext once) (scope: apps:write)", "operationId": "createApplicationSecret"},
 			},
-			"/openapi/v1/applications/{application_id}/secrets/{secret_id}": gin.H{
+			"/api/openapi/v1/applications/{application_id}/secrets/{secret_id}": gin.H{
 				"delete": gin.H{"summary": "Delete a client secret (scope: apps:write)", "operationId": "deleteApplicationSecret"},
 			},
 		},
