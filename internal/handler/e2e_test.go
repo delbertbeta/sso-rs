@@ -745,6 +745,64 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 	}
 }
 
+func TestOIDCPublicCORS(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const frontendOrigin = "https://sso.staging.delbertbeta.life"
+	const thirdPartyOrigin = "https://oidc-playground.akamai.com"
+
+	router := handler.NewRouter(&handler.Server{
+		Cfg: &config.Config{
+			FrontendOrigin: frontendOrigin,
+			BackendOrigin:  frontendOrigin,
+		},
+	})
+
+	// Discovery GET from third-party origin succeeds with wildcard CORS and advertises "none".
+	req := httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil)
+	req.Header.Set("Origin", thirdPartyOrigin)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Header().Get("Access-Control-Allow-Origin") != "*" || !strings.Contains(w.Body.String(), `"none"`) {
+		t.Fatalf("discovery CORS unexpected: status=%d acao=%q body=%s", w.Code, w.Header().Get("Access-Control-Allow-Origin"), w.Body.String())
+	}
+
+	// Preflight on all public OIDC endpoints succeeds for third-party origins without credentials.
+	for _, tc := range []struct{ path, method string }{
+		{"/.well-known/openid-configuration", http.MethodGet},
+		{"/.well-known/jwks.json", http.MethodGet},
+		{"/api/oidc/token", http.MethodPost},
+		{"/api/oidc/userinfo", http.MethodGet},
+	} {
+		req := httptest.NewRequest(http.MethodOptions, tc.path, nil)
+		req.Header.Set("Origin", thirdPartyOrigin)
+		req.Header.Set("Access-Control-Request-Method", tc.method)
+		req.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusNoContent || w.Header().Get("Access-Control-Allow-Origin") != "*" || w.Header().Get("Access-Control-Allow-Credentials") != "" {
+			t.Fatalf("preflight %s unexpected: status=%d acao=%q acac=%q", tc.path, w.Code, w.Header().Get("Access-Control-Allow-Origin"), w.Header().Get("Access-Control-Allow-Credentials"))
+		}
+	}
+
+	// Cookie-authenticated endpoints remain restricted to FrontendOrigin.
+	req = httptest.NewRequest(http.MethodGet, "/api/user", nil)
+	req.Header.Set("Origin", thirdPartyOrigin)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for third-party /api/user, got %d", w.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodOptions, "/api/user", nil)
+	req.Header.Set("Origin", frontendOrigin)
+	req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent || w.Header().Get("Access-Control-Allow-Origin") != frontendOrigin || w.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatalf("frontend /api/user preflight unexpected: status=%d acao=%q acac=%q", w.Code, w.Header().Get("Access-Control-Allow-Origin"), w.Header().Get("Access-Control-Allow-Credentials"))
+	}
+}
+
 func assertErrorCode(t *testing.T, w *httptest.ResponseRecorder, wantStatus, wantCode int) {
 	t.Helper()
 	if w.Code != wantStatus {

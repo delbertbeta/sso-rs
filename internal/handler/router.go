@@ -46,12 +46,25 @@ func NewRouter(s *Server) *gin.Engine {
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
 
-	r.Use(cors.New(cors.Config{
+	publicOIDCCORS := cors.New(cors.Config{
+		AllowAllOrigins: true,
+		AllowMethods:    []string{http.MethodGet, http.MethodPost, http.MethodOptions},
+		AllowHeaders:    []string{"Authorization", "Accept", "Content-Type"},
+	})
+	frontendCORS := cors.New(cors.Config{
 		AllowOrigins:     []string{s.Cfg.FrontendOrigin},
 		AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodDelete},
 		AllowHeaders:     []string{"Authorization", "Accept", "Content-Type"},
 		AllowCredentials: true,
-	}))
+	})
+	r.Use(func(c *gin.Context) {
+		switch c.Request.URL.Path {
+		case "/.well-known/openid-configuration", "/.well-known/jwks.json", "/api/oidc/token", "/api/oidc/userinfo":
+			publicOIDCCORS(c)
+		default:
+			frontendCORS(c)
+		}
+	})
 
 	r.GET("/", func(c *gin.Context) {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte("<h1>Hello, World!</h1>"))
