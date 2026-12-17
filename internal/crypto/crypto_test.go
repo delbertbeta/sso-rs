@@ -107,7 +107,7 @@ func TestOIDCKeysSignAndJWK(t *testing.T) {
 		t.Fatalf("NewOIDCKeys error: %v", err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	tokStr, err := keys.SignIDToken("https://sso.example.com/", "7", "app-1", now, now.Add(time.Hour))
+	tokStr, err := keys.SignIDToken("https://sso.example.com/", "7", "app-1", "nonce-123", now, now.Add(time.Hour))
 	if err != nil {
 		t.Fatalf("SignIDToken error: %v", err)
 	}
@@ -118,8 +118,38 @@ func TestOIDCKeysSignAndJWK(t *testing.T) {
 	if err != nil || !parsed.Valid {
 		t.Fatalf("JWT verification failed: err=%v", err)
 	}
+	claims := parsed.Claims.(jwt.MapClaims)
+	if claims["nonce"] != "nonce-123" {
+		t.Fatalf("expected nonce claim, got %+v", claims)
+	}
 	jwk := keys.JWK()
 	if jwk["kty"] != "RSA" || jwk["alg"] != "RS256" || jwk["kid"] != "1" || jwk["e"] != "AQAB" || jwk["n"] == "" {
 		t.Fatalf("unexpected JWK: %+v", jwk)
+	}
+}
+
+func TestTOTPAndRecoveryAndPKCE(t *testing.T) {
+	secret, otpURL, err := GenerateTOTP("delbertbeta.life", "alice")
+	if err != nil || secret == "" || otpURL == "" {
+		t.Fatalf("GenerateTOTP failed: secret=%q url=%q err=%v", secret, otpURL, err)
+	}
+	codes, err := GenerateRecoveryCodes(RecoveryCodeCount)
+	if err != nil || len(codes) != RecoveryCodeCount {
+		t.Fatalf("GenerateRecoveryCodes failed: len=%d err=%v", len(codes), err)
+	}
+	if HashRecoveryCode(codes[0]) != HashRecoveryCode(codes[0]+" ") {
+		t.Fatalf("recovery code hash normalization mismatch")
+	}
+
+	// RFC 7636 Appendix B test vector
+	const (
+		verifier  = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+		challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+	)
+	if !VerifyPKCE(verifier, challenge, "S256") {
+		t.Fatalf("expected RFC 7636 S256 vector to verify")
+	}
+	if VerifyPKCE("wrong", challenge, "S256") {
+		t.Fatalf("expected wrong verifier to fail")
 	}
 }

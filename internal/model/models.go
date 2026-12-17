@@ -58,24 +58,71 @@ type ApplicationAccessGrant struct {
 }
 
 type AuthorizationCode struct {
-	Code          string    `gorm:"column:code;primaryKey"`
-	ApplicationID string    `gorm:"column:application_id;not null"`
-	UserID        int32     `gorm:"column:user_id;not null"`
-	Scopes        string    `gorm:"column:scopes;not null"`
-	RedirectURI   string    `gorm:"column:redirect_uri;not null"`
-	ExpiresAt     time.Time `gorm:"column:expires_at;not null"`
-	CreatedAt     time.Time `gorm:"column:created_at;not null"`
+	Code                string    `gorm:"column:code;primaryKey"`
+	ApplicationID       string    `gorm:"column:application_id;not null"`
+	UserID              int32     `gorm:"column:user_id;not null"`
+	Scopes              string    `gorm:"column:scopes;not null"`
+	RedirectURI         string    `gorm:"column:redirect_uri;not null"`
+	CodeChallenge       *string   `gorm:"column:code_challenge"`
+	CodeChallengeMethod *string   `gorm:"column:code_challenge_method"`
+	Nonce               *string   `gorm:"column:nonce"`
+	ExpiresAt           time.Time `gorm:"column:expires_at;not null"`
+	CreatedAt           time.Time `gorm:"column:created_at;not null"`
 }
 
 type Token struct {
+	ID               int32      `gorm:"column:id;primaryKey;autoIncrement"`
+	ApplicationID    string     `gorm:"column:application_id;not null"`
+	UserID           int32      `gorm:"column:user_id;not null"`
+	AccessToken      string     `gorm:"column:access_token;uniqueIndex;not null"`
+	RefreshToken     string     `gorm:"column:refresh_token;uniqueIndex;not null"`
+	Scopes           string     `gorm:"column:scopes;not null"`
+	ExpiresAt        time.Time  `gorm:"column:expires_at;not null"`
+	RefreshExpiresAt *time.Time `gorm:"column:refresh_expires_at"`
+	CreatedAt        time.Time  `gorm:"column:created_at;not null"`
+}
+
+type OIDCKey struct {
 	ID            int32     `gorm:"column:id;primaryKey;autoIncrement"`
-	ApplicationID string    `gorm:"column:application_id;not null"`
-	UserID        int32     `gorm:"column:user_id;not null"`
-	AccessToken   string    `gorm:"column:access_token;uniqueIndex;not null"`
-	RefreshToken  string    `gorm:"column:refresh_token;uniqueIndex;not null"`
-	Scopes        string    `gorm:"column:scopes;not null"`
-	ExpiresAt     time.Time `gorm:"column:expires_at;not null"`
+	PrivateKeyPEM string    `gorm:"column:private_key_pem;not null"`
+	PublicJWK     string    `gorm:"column:public_jwk;not null"`
 	CreatedAt     time.Time `gorm:"column:created_at;not null"`
+	UpdatedAt     time.Time `gorm:"column:updated_at;not null"`
+}
+
+func (OIDCKey) TableName() string {
+	return "oidc_keys"
+}
+
+type UserTOTP struct {
+	UserID    int32     `gorm:"column:user_id;primaryKey"`
+	Secret    string    `gorm:"column:secret;not null"`
+	Enabled   bool      `gorm:"column:enabled;not null"`
+	CreatedAt time.Time `gorm:"column:created_at;not null"`
+	UpdatedAt time.Time `gorm:"column:updated_at;not null"`
+}
+
+type UserRecoveryCode struct {
+	ID        int32      `gorm:"column:id;primaryKey;autoIncrement"`
+	UserID    int32      `gorm:"column:user_id;not null"`
+	CodeHash  string     `gorm:"column:code_hash;not null"`
+	UsedAt    *time.Time `gorm:"column:used_at"`
+	CreatedAt time.Time  `gorm:"column:created_at;not null"`
+}
+
+type UserPasskey struct {
+	ID             int32      `gorm:"column:id;primaryKey;autoIncrement"`
+	UserID         int32      `gorm:"column:user_id;not null"`
+	Name           string     `gorm:"column:name;not null"`
+	CredentialID   string     `gorm:"column:credential_id;uniqueIndex;not null"`
+	PublicKey      []byte     `gorm:"column:public_key;not null"`
+	AAGUID         string     `gorm:"column:aaguid;not null"`
+	SignCount      uint32     `gorm:"column:sign_count;not null"`
+	Transports     string     `gorm:"column:transports;not null"`
+	BackupEligible bool       `gorm:"column:backup_eligible;not null"`
+	BackupState    bool       `gorm:"column:backup_state;not null"`
+	LastUsedAt     *time.Time `gorm:"column:last_used_at"`
+	CreatedAt      time.Time  `gorm:"column:created_at;not null"`
 }
 
 type SeaQLMigration struct {

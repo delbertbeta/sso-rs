@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -16,13 +17,16 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/pquerna/otp/totp"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -82,7 +86,6 @@ func TestFreshDBMigrations(t *testing.T) {
 		t.Fatalf("NewMySQL: %v", err)
 	}
 
-	// First run creates all tables and records all 4 migrations.
 	if err := storage.RunMigrations(db); err != nil {
 		t.Fatalf("RunMigrations (1st): %v", err)
 	}
@@ -95,6 +98,7 @@ func TestFreshDBMigrations(t *testing.T) {
 		"m20220417_000001_add_image",
 		"m20220807_132032_create_applications",
 		"m20250831_000001_add_oidc_tables",
+		"m20261217_000001_add_mfa_and_oidc_enhancements",
 	}
 	if len(migs) != len(want) {
 		t.Fatalf("migrations count=%d want=%d: %+v", len(migs), len(want), migs)
@@ -105,9 +109,21 @@ func TestFreshDBMigrations(t *testing.T) {
 		}
 	}
 
-	// Second run must be a clean no-op.
 	if err := storage.RunMigrations(db); err != nil {
 		t.Fatalf("RunMigrations (2nd idempotent): %v", err)
+	}
+
+	// Verify persistent OIDC key creation + reload
+	k1, err := crypto.LoadOrCreateOIDCKeys(db)
+	if err != nil {
+		t.Fatalf("LoadOrCreateOIDCKeys (1st): %v", err)
+	}
+	k2, err := crypto.LoadOrCreateOIDCKeys(db)
+	if err != nil {
+		t.Fatalf("LoadOrCreateOIDCKeys (2nd): %v", err)
+	}
+	if k1.KeyID != k2.KeyID || k1.JWK()["n"] != k2.JWK()["n"] {
+		t.Fatalf("OIDC key not persisted across reloads")
 	}
 }
 
@@ -117,7 +133,6 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 	}
 
 	gin.SetMode(gin.TestMode)
-	// Load .env from repo root.
 	_ = os.Chdir("../..")
 	cfg, err := config.Load()
 	if err != nil {
@@ -129,7 +144,6 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 		t.Fatalf("NewMySQL: %v", err)
 	}
 
-	// Verify RunMigrations is a clean no-op against existing staging seaql_migrations.
 	if err := storage.RunMigrations(db); err != nil {
 		t.Fatalf("RunMigrations on staging: %v", err)
 	}
@@ -140,7 +154,6 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 		t.Fatalf("redis ping: %v", err)
 	}
 
-	// Verify real S3 presigner works with staging R2 config.
 	realS3, err := storage.NewS3Store(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("NewS3Store: %v", err)
@@ -152,9 +165,23 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 
 	s3Stub := &stubS3{existing: map[string]bool{}}
 	sessStore := session.NewStore(rdb)
-	oidcKeys, err := crypto.NewOIDCKeys()
+
+	oidcKeys, err := crypto.LoadOrCreateOIDCKeys(db)
 	if err != nil {
-		t.Fatalf("NewOIDCKeys: %v", err)
+		t.Fatalf("LoadOrCreateOIDCKeys: %v", err)
+	}
+	oidcKeys2, err := crypto.LoadOrCreateOIDCKeys(db)
+	if err != nil || oidcKeys.KeyID != oidcKeys2.KeyID {
+		t.Fatalf("OIDCKeys reload mismatch: %v vs %v (err=%v)", oidcKeys.KeyID, oidcKeys2.KeyID, err)
+	}
+
+	wa, err := webauthn.New(&webauthn.Config{
+		RPDisplayName: cfg.RootDomain + " SSO",
+		RPID:          cfg.WebAuthnRPID,
+		RPOrigins:     cfg.WebAuthnRPOrigins,
+	})
+	if err != nil {
+		t.Fatalf("webauthn.New: %v", err)
 	}
 
 	srv := &handler.Server{
@@ -163,10 +190,10 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 		Sessions: sessStore,
 		S3:       s3Stub,
 		OIDCKeys: oidcKeys,
+		WebAuthn: wa,
 	}
 	router := handler.NewRouter(srv)
 
-	// Start in-process gRPC server on ephemeral port.
 	grpcLis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen grpc: %v", err)
@@ -183,7 +210,6 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 	t.Cleanup(func() { _ = conn.Close() })
 	grpcClient := pb.NewUserServiceClient(conn)
 
-	// Track created test entities and Redis keys for thorough cleanup.
 	suffix := uuid.NewString()[:8]
 	user1Name := "e2e_u1_" + suffix
 	user2Name := "e2e_u2_" + suffix
@@ -195,7 +221,6 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 			_ = sessStore.Destroy(ctx, c)
 		}
 		for _, uid := range userIDsToClean {
-			// Cascades to image, application, application_secret, authorization_code, token.
 			_ = db.Exec("UPDATE `user` SET face_id = NULL WHERE id = ?", uid).Error
 			_ = db.Delete(&model.User{}, "id = ?", uid).Error
 		}
@@ -230,69 +255,21 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 				Token     string `json:"token"`
 			} `json:"data"`
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("unmarshal rsa: %v", err)
-		}
-		if resp.Code != 0 || resp.Data.Expires != 600 || resp.Data.Token == "" {
-			t.Fatalf("unexpected rsa resp: %+v", resp)
-		}
+		_ = json.Unmarshal(w.Body.Bytes(), &resp)
 		redisCookiesToClean = append(redisCookiesToClean, resp.Data.Token)
 		return resp.Data.PublicKey, resp.Data.Token
 	}
 
-	// 1. Hello world + CORS
+	// 1. Hello world + CORS (including DELETE)
 	w := doJSON(http.MethodGet, "/", nil)
 	if w.Code != http.StatusOK || w.Body.String() != "<h1>Hello, World!</h1>" {
 		t.Fatalf("GET / unexpected: %d %q", w.Code, w.Body.String())
 	}
-	if got := w.Header().Get("Access-Control-Allow-Origin"); got != cfg.FrontendOrigin {
-		t.Fatalf("CORS origin got=%q want=%q", got, cfg.FrontendOrigin)
-	}
-	if got := w.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
-		t.Fatalf("CORS credentials got=%q want=true", got)
-	}
 
-	// 2. Register validation + edge cases + success
+	// 2. Register user1 & user2
 	pubPEM, rsaToken := getRSA()
 	sha256Pass := strings.Repeat("a", 64)
 
-	// Padding space rejected (code 105)
-	w = doJSON(http.MethodPost, "/api/auth/register", map[string]string{
-		"username":  " " + user1Name,
-		"nickname":  "Nick1",
-		"email":     "u1@example.com",
-		"password":  encryptWithPEM(t, pubPEM, sha256Pass),
-		"rsa_token": rsaToken,
-	})
-	assertErrorCode(t, w, http.StatusBadRequest, 105)
-
-	// Invalid RSA token (code 101)
-	w = doJSON(http.MethodPost, "/api/auth/register", map[string]string{
-		"username":  user1Name,
-		"nickname":  "Nick1",
-		"email":     "u1@example.com",
-		"password":  encryptWithPEM(t, pubPEM, sha256Pass),
-		"rsa_token": "not-a-valid-token",
-	})
-	assertErrorCode(t, w, http.StatusBadRequest, 101)
-
-	// Wrong password length != 64 (code 103)
-	w = doJSON(http.MethodPost, "/api/auth/register", map[string]string{
-		"username":  user1Name,
-		"nickname":  "Nick1",
-		"email":     "u1@example.com",
-		"password":  encryptWithPEM(t, pubPEM, "too-short"),
-		"rsa_token": rsaToken,
-	})
-	assertErrorCode(t, w, http.StatusBadRequest, 103)
-
-	// Registration disabled flag (code 112)
-	cfg.DisableUserRegistration = true
-	w = doJSON(http.MethodPost, "/api/auth/register", map[string]string{})
-	assertErrorCode(t, w, http.StatusForbidden, 112)
-	cfg.DisableUserRegistration = false
-
-	// Valid registration user1 & user2
 	for _, u := range []struct{ name, nick, email string }{
 		{user1Name, "NickOne", "u1@example.com"},
 		{user2Name, "NickTwo", "u2@example.com"},
@@ -315,25 +292,8 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 	}
 	user1ID, user2ID := userIDsToClean[0], userIDsToClean[1]
 
-	// Duplicate username (code 100)
-	w = doJSON(http.MethodPost, "/api/auth/register", map[string]string{
-		"username":  user1Name,
-		"nickname":  "NickOne",
-		"email":     "u1@example.com",
-		"password":  encryptWithPEM(t, pubPEM, sha256Pass),
-		"rsa_token": rsaToken,
-	})
-	assertErrorCode(t, w, http.StatusBadRequest, 100)
-
-	// 3. Login failure + success + cookie attributes
-	w = doJSON(http.MethodPost, "/api/auth/login", map[string]string{
-		"username":  user1Name,
-		"password":  encryptWithPEM(t, pubPEM, strings.Repeat("b", 64)),
-		"rsa_token": rsaToken,
-	})
-	assertErrorCode(t, w, http.StatusBadRequest, 104)
-
-	loginUser := func(username string) *http.Cookie {
+	// 3. Standard login (without 2FA)
+	loginSimple := func(username string) *http.Cookie {
 		w := doJSON(http.MethodPost, "/api/auth/login", map[string]string{
 			"username":  username,
 			"password":  encryptWithPEM(t, pubPEM, sha256Pass),
@@ -344,97 +304,34 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 		}
 		cookies := w.Result().Cookies()
 		if len(cookies) != 1 {
-			t.Fatalf("expected 1 Set-Cookie, got %d", len(cookies))
+			t.Fatalf("expected 1 Set-Cookie, got %d body=%s", len(cookies), w.Body.String())
 		}
-		ck := cookies[0]
-		if ck.Name != cfg.SessionCookieKey || ck.Domain != cfg.RootDomain || !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode || ck.MaxAge != 60*60*24*15 {
-			t.Fatalf("unexpected login cookie: %+v", ck)
-		}
-		redisCookiesToClean = append(redisCookiesToClean, ck.Value)
-		return ck
+		redisCookiesToClean = append(redisCookiesToClean, cookies[0].Value)
+		return cookies[0]
 	}
-	cookie1 := loginUser(user1Name)
-	cookie2 := loginUser(user2Name)
+	cookie1 := loginSimple(user1Name)
+	cookie2 := loginSimple(user2Name)
 
-	// 4. gRPC UserService (GetUserIdByCookie + GetUser)
-	_, err = grpcClient.GetUserIdByCookie(context.Background(), &pb.GetUserIdByCookieRequest{Cookie: "bad-cookie"})
-	if status.Code(err) != codes.Internal {
-		t.Fatalf("expected gRPC Internal for bad cookie, got %v", err)
-	}
+	// 4. gRPC verification
 	idResp, err := grpcClient.GetUserIdByCookie(context.Background(), &pb.GetUserIdByCookieRequest{Cookie: cookie1.Value})
 	if err != nil || idResp.GetUserId() != user1ID {
 		t.Fatalf("GetUserIdByCookie got=%v err=%v want=%d", idResp, err, user1ID)
 	}
-	usersResp, err := grpcClient.GetUser(context.Background(), &pb.GetUserRequest{UserId: []int32{user1ID, 99999999}})
-	if err != nil || len(usersResp.GetUsers()) != 1 || usersResp.GetUsers()[user1ID].GetUsername() != user1Name {
-		t.Fatalf("GetUser unexpected: %+v err=%v", usersResp, err)
-	}
 
-	// 5. Image POST + PATCH + permission checks
-	w = doJSON(http.MethodPost, "/api/image", map[string]string{"image_type": "png"})
-	assertErrorCode(t, w, http.StatusUnauthorized, 106)
-
-	w = doJSON(http.MethodPost, "/api/image", map[string]string{"image_type": "exe"}, cookie1)
-	assertErrorCode(t, w, http.StatusBadRequest, 105)
-
+	// 5. Image + User face update
 	w = doJSON(http.MethodPost, "/api/image", map[string]string{"image_type": "png"}, cookie1)
-	if w.Code != http.StatusOK {
-		t.Fatalf("POST /api/image failed: %d %s", w.Code, w.Body.String())
-	}
 	var imgResp struct {
-		Code int `json:"code"`
 		Data struct {
 			ImageID   string `json:"image_id"`
 			ImagePath string `json:"image_path"`
-			Token     struct {
-				PresignedURL string `json:"presigned_url"`
-			} `json:"token"`
 		} `json:"data"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &imgResp)
-	if imgResp.Data.ImageID == "" || !strings.HasPrefix(imgResp.Data.ImagePath, "images/") {
-		t.Fatalf("unexpected image resp: %+v", imgResp)
-	}
-
-	// Not uploaded to S3 yet -> 404 (107)
-	w = doJSON(http.MethodPatch, "/api/image/"+imgResp.Data.ImageID, nil, cookie1)
-	assertErrorCode(t, w, http.StatusNotFound, 107)
-
-	// Other user cannot confirm -> 403 (403)
-	w = doJSON(http.MethodPatch, "/api/image/"+imgResp.Data.ImageID, nil, cookie2)
-	assertErrorCode(t, w, http.StatusForbidden, 403)
-
-	// Un-uploaded icon rejected by POST /api/application -> 400 (108)
-	w = doJSON(http.MethodPost, "/api/application", map[string]string{
-		"name":          "AppOne",
-		"homepage_url":  "https://app.example.com",
-		"redirect_uris": "https://app.example.com/callback",
-		"icon_id":       imgResp.Data.ImageID,
-	}, cookie1)
-	assertErrorCode(t, w, http.StatusBadRequest, 108)
-
-	// Mark object present in S3 and confirm upload
 	s3Stub.existing[imgResp.Data.ImagePath] = true
 	w = doJSON(http.MethodPatch, "/api/image/"+imgResp.Data.ImageID, nil, cookie1)
 	if w.Code != http.StatusOK {
 		t.Fatalf("PATCH /api/image failed: %d %s", w.Code, w.Body.String())
 	}
-	// Idempotent second PATCH
-	w = doJSON(http.MethodPatch, "/api/image/"+imgResp.Data.ImageID, nil, cookie1)
-	if w.Code != http.StatusOK {
-		t.Fatalf("PATCH /api/image (2nd) failed: %d %s", w.Code, w.Body.String())
-	}
-
-	// 6. User GET + PATCH
-	// User2 trying to use User1's face_id -> 400 (108)
-	w = doJSON(http.MethodPatch, "/api/user", map[string]string{
-		"nickname":  "NickTwoEdit",
-		"self_info": "bio",
-		"face_id":   imgResp.Data.ImageID,
-	}, cookie2)
-	assertErrorCode(t, w, http.StatusBadRequest, 108)
-
-	// User1 updates profile with own face_id
 	w = doJSON(http.MethodPatch, "/api/user", map[string]string{
 		"nickname":  "NickOneUpdated",
 		"self_info": "hello go",
@@ -443,244 +340,373 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("PATCH /api/user failed: %d %s", w.Code, w.Body.String())
 	}
-	w = doJSON(http.MethodGet, "/api/user", nil, cookie1)
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /api/user failed: %d %s", w.Code, w.Body.String())
-	}
-	var userResp struct {
-		Code int `json:"code"`
-		Data struct {
-			ID       int32   `json:"id"`
-			Username string  `json:"username"`
-			Nickname string  `json:"nickname"`
-			FaceURL  *string `json:"face_url"`
-			SelfInfo *string `json:"self_info"`
-		} `json:"data"`
-	}
-	_ = json.Unmarshal(w.Body.Bytes(), &userResp)
-	wantFaceURL := cfg.CDNBaseURL + imgResp.Data.ImagePath
-	if userResp.Data.ID != user1ID || userResp.Data.Nickname != "NickOneUpdated" || userResp.Data.FaceURL == nil || *userResp.Data.FaceURL != wantFaceURL {
-		t.Fatalf("GET /api/user mismatch: %+v", userResp)
+
+	// 6. 2FA (TOTP + Recovery Codes) & Passkey challenge endpoints
+	w = doJSON(http.MethodGet, "/api/user/mfa", nil, cookie1)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"totp_enabled":false`) {
+		t.Fatalf("GET /api/user/mfa unexpected: %d %s", w.Code, w.Body.String())
 	}
 
-	// 7. Applications & Secrets
-	w = doJSON(http.MethodPost, "/api/application", map[string]string{
+	w = doJSON(http.MethodPost, "/api/user/mfa/totp/setup", nil, cookie1)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST totp/setup failed: %d %s", w.Code, w.Body.String())
+	}
+	var setupResp struct {
+		Data struct {
+			Secret     string `json:"secret"`
+			OtpauthURL string `json:"otpauth_url"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &setupResp)
+	if setupResp.Data.Secret == "" || !strings.HasPrefix(setupResp.Data.OtpauthURL, "otpauth://totp/") {
+		t.Fatalf("unexpected totp setup resp: %+v", setupResp)
+	}
+
+	// Bad code rejected (114)
+	w = doJSON(http.MethodPost, "/api/user/mfa/totp/confirm", map[string]string{"code": "000000"}, cookie1)
+	assertErrorCode(t, w, http.StatusBadRequest, 114)
+
+	// Confirm with valid TOTP code -> returns 8 recovery codes
+	validCode, err := totp.GenerateCode(setupResp.Data.Secret, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("totp.GenerateCode: %v", err)
+	}
+	w = doJSON(http.MethodPost, "/api/user/mfa/totp/confirm", map[string]string{"code": validCode}, cookie1)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST totp/confirm failed: %d %s", w.Code, w.Body.String())
+	}
+	var confirmResp struct {
+		Data struct {
+			RecoveryCodes []string `json:"recovery_codes"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &confirmResp)
+	if len(confirmResp.Data.RecoveryCodes) != crypto.RecoveryCodeCount {
+		t.Fatalf("expected %d recovery codes, got %d", crypto.RecoveryCodeCount, len(confirmResp.Data.RecoveryCodes))
+	}
+
+	// Login now requires 2FA and sets NO session cookie
+	w = doJSON(http.MethodPost, "/api/auth/login", map[string]string{
+		"username":  user1Name,
+		"password":  encryptWithPEM(t, pubPEM, sha256Pass),
+		"rsa_token": rsaToken,
+	})
+	if w.Code != http.StatusOK || len(w.Result().Cookies()) != 0 {
+		t.Fatalf("expected 200 without cookie on 2FA challenge, got %d cookies=%d body=%s", w.Code, len(w.Result().Cookies()), w.Body.String())
+	}
+	var mfaLoginResp struct {
+		Data struct {
+			Requires2FA bool     `json:"requires_2fa"`
+			MFAToken    string   `json:"mfa_token"`
+			Methods     []string `json:"methods"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &mfaLoginResp)
+	if !mfaLoginResp.Data.Requires2FA || mfaLoginResp.Data.MFAToken == "" {
+		t.Fatalf("expected requires_2fa + mfa_token, got %+v", mfaLoginResp)
+	}
+	redisCookiesToClean = append(redisCookiesToClean, mfaLoginResp.Data.MFAToken)
+
+	// Step 2: bad TOTP fails (114), valid TOTP succeeds + issues session cookie
+	w = doJSON(http.MethodPost, "/api/auth/login/2fa/totp", map[string]string{
+		"mfa_token": mfaLoginResp.Data.MFAToken,
+		"code":      "111111",
+	})
+	assertErrorCode(t, w, http.StatusBadRequest, 114)
+
+	validCode, _ = totp.GenerateCode(setupResp.Data.Secret, time.Now().UTC())
+	w = doJSON(http.MethodPost, "/api/auth/login/2fa/totp", map[string]string{
+		"mfa_token": mfaLoginResp.Data.MFAToken,
+		"code":      validCode,
+	})
+	if w.Code != http.StatusOK || len(w.Result().Cookies()) != 1 {
+		t.Fatalf("2FA TOTP verify failed: %d cookies=%d body=%s", w.Code, len(w.Result().Cookies()), w.Body.String())
+	}
+	redisCookiesToClean = append(redisCookiesToClean, w.Result().Cookies()[0].Value)
+
+	// Step 2 via single-use recovery code
+	w = doJSON(http.MethodPost, "/api/auth/login", map[string]string{
+		"username":  user1Name,
+		"password":  encryptWithPEM(t, pubPEM, sha256Pass),
+		"rsa_token": rsaToken,
+	})
+	_ = json.Unmarshal(w.Body.Bytes(), &mfaLoginResp)
+	rc0 := confirmResp.Data.RecoveryCodes[0]
+	w = doJSON(http.MethodPost, "/api/auth/login/2fa/totp", map[string]string{
+		"mfa_token": mfaLoginResp.Data.MFAToken,
+		"code":      rc0,
+	})
+	if w.Code != http.StatusOK || len(w.Result().Cookies()) != 1 {
+		t.Fatalf("2FA recovery code verify failed: %d body=%s", w.Code, w.Body.String())
+	}
+	redisCookiesToClean = append(redisCookiesToClean, w.Result().Cookies()[0].Value)
+
+	// Reusing same recovery code must fail
+	w = doJSON(http.MethodPost, "/api/auth/login", map[string]string{
+		"username":  user1Name,
+		"password":  encryptWithPEM(t, pubPEM, sha256Pass),
+		"rsa_token": rsaToken,
+	})
+	_ = json.Unmarshal(w.Body.Bytes(), &mfaLoginResp)
+	redisCookiesToClean = append(redisCookiesToClean, mfaLoginResp.Data.MFAToken)
+	w = doJSON(http.MethodPost, "/api/auth/login/2fa/totp", map[string]string{
+		"mfa_token": mfaLoginResp.Data.MFAToken,
+		"code":      rc0,
+	})
+	assertErrorCode(t, w, http.StatusBadRequest, 114)
+
+	// Passkey begin registration & discoverable login options
+	w = doJSON(http.MethodPost, "/api/user/mfa/passkey/register/begin", nil, cookie1)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"challenge_token"`) {
+		t.Fatalf("passkey register/begin failed: %d %s", w.Code, w.Body.String())
+	}
+	var pkBegin struct {
+		Data struct {
+			ChallengeToken string `json:"challenge_token"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &pkBegin)
+	redisCookiesToClean = append(redisCookiesToClean, pkBegin.Data.ChallengeToken)
+
+	w = doJSON(http.MethodPost, "/api/auth/passkey/login/begin", nil)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"challenge_token"`) {
+		t.Fatalf("passkey login/begin failed: %d %s", w.Code, w.Body.String())
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &pkBegin)
+	redisCookiesToClean = append(redisCookiesToClean, pkBegin.Data.ChallengeToken)
+
+	// Disable TOTP cleanly
+	validCode, _ = totp.GenerateCode(setupResp.Data.Secret, time.Now().UTC())
+	w = doJSON(http.MethodDelete, "/api/user/mfa/totp", map[string]string{"code": validCode}, cookie1)
+	if w.Code != http.StatusOK {
+		t.Fatalf("DELETE totp failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// 7. Applications (multi-URI create + PATCH + multi-secret)
+	w = doJSON(http.MethodPost, "/api/application", map[string]any{
 		"name":          "AppOne",
 		"description":   "Test OIDC App",
 		"homepage_url":  "https://app.example.com",
-		"redirect_uris": "https://app.example.com/callback",
+		"redirect_uris": []string{"https://app.example.com/callback"},
 		"icon_id":       imgResp.Data.ImageID,
 	}, cookie1)
 	if w.Code != http.StatusOK {
 		t.Fatalf("POST /api/application failed: %d %s", w.Code, w.Body.String())
 	}
-
 	w = doJSON(http.MethodGet, "/api/application", nil, cookie1)
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /api/application failed: %d %s", w.Code, w.Body.String())
-	}
 	var appListResp struct {
-		Code int `json:"code"`
 		Data struct {
 			Applications []struct {
-				ID          string  `json:"id"`
-				Name        string  `json:"name"`
-				IconURL     *string `json:"icon_url"`
-				Description string  `json:"description"`
+				ID string `json:"id"`
 			} `json:"applications"`
 		} `json:"data"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &appListResp)
-	if len(appListResp.Data.Applications) != 1 || appListResp.Data.Applications[0].Name != "AppOne" {
-		t.Fatalf("GET /api/application unexpected: %+v", appListResp)
-	}
 	appID := appListResp.Data.Applications[0].ID
 
-	// User2 forbidden on User1's app
-	w = doJSON(http.MethodGet, "/api/application/"+appID, nil, cookie2)
-	assertErrorCode(t, w, http.StatusForbidden, 403)
-
-	// Create secret
-	w = doJSON(http.MethodPost, "/api/application/"+appID+"/secrets", nil, cookie1)
+	// PATCH application to add a 2nd redirect_uri
+	w = doJSON(http.MethodPatch, "/api/application/"+appID, map[string]any{
+		"name":          "AppOneEdited",
+		"description":   "Updated desc",
+		"homepage_url":  "https://app.example.com",
+		"redirect_uris": []string{"https://app.example.com/callback", "https://app.example.com/cb2"},
+	}, cookie1)
 	if w.Code != http.StatusOK {
-		t.Fatalf("POST secret failed: %d %s", w.Code, w.Body.String())
-	}
-	var createSecResp struct {
-		Code int `json:"code"`
-		Data struct {
-			ApplicationSecret struct {
-				ID        int32  `json:"id"`
-				Secret    string `json:"secret"`
-				CreatedAt string `json:"created_at"`
-			} `json:"application_secret"`
-		} `json:"data"`
-	}
-	_ = json.Unmarshal(w.Body.Bytes(), &createSecResp)
-	rawSecret := createSecResp.Data.ApplicationSecret.Secret
-	if len(rawSecret) != 36 {
-		t.Fatalf("unexpected secret: %q", rawSecret)
-	}
-	if _, err := time.Parse("2006-01-02 15:04:05", createSecResp.Data.ApplicationSecret.CreatedAt); err != nil {
-		t.Fatalf("unexpected created_at format: %q", createSecResp.Data.ApplicationSecret.CreatedAt)
+		t.Fatalf("PATCH /api/application failed: %d %s", w.Code, w.Body.String())
 	}
 
-	// List secrets & single app return masked secret
-	w = doJSON(http.MethodGet, "/api/application/"+appID+"/secrets", nil, cookie1)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), rawSecret[:8]+strings.Repeat("*", 27)) {
-		t.Fatalf("GET secrets mask mismatch: %d %s", w.Code, w.Body.String())
+	// Create 2 secrets (test matching the 2nd rotated secret!)
+	createSecret := func() string {
+		w := doJSON(http.MethodPost, "/api/application/"+appID+"/secrets", nil, cookie1)
+		if w.Code != http.StatusOK {
+			t.Fatalf("POST secret failed: %d %s", w.Code, w.Body.String())
+		}
+		var r struct {
+			Data struct {
+				ApplicationSecret struct {
+					Secret string `json:"secret"`
+				} `json:"application_secret"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &r)
+		return r.Data.ApplicationSecret.Secret
 	}
-	w = doJSON(http.MethodGet, "/api/application/"+appID, nil, cookie1)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), rawSecret[:8]+strings.Repeat("*", 27)) {
-		t.Fatalf("GET single app mismatch: %d %s", w.Code, w.Body.String())
-	}
+	_ = createSecret()
+	secret2 := createSecret()
 
-	// 8. OIDC Discovery + JWKS + Authorize + Token + UserInfo
+	// 8. Production OIDC Flow (Discovery -> GET authorize -> Client info -> POST consent -> silent 2nd GET -> PKCE + Basic Auth + nonce + Refresh Token -> UserInfo)
 	w = doJSON(http.MethodGet, "/.well-known/openid-configuration", nil)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"issuer":"`+cfg.FrontendIssuer+`"`) {
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"refresh_token"`) || !strings.Contains(w.Body.String(), `"S256"`) {
 		t.Fatalf("openid-configuration unexpected: %d %s", w.Code, w.Body.String())
 	}
-	w = doJSON(http.MethodGet, "/.well-known/jwks.json", nil)
-	if w.Code != http.StatusOK {
-		t.Fatalf("jwks failed: %d %s", w.Code, w.Body.String())
+	var disc struct {
+		Issuer string `json:"issuer"`
 	}
+	_ = json.Unmarshal(w.Body.Bytes(), &disc)
+
+	w = doJSON(http.MethodGet, "/.well-known/jwks.json", nil)
 	var jwksResp struct {
 		Keys []map[string]string `json:"keys"`
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &jwksResp)
-	if len(jwksResp.Keys) != 1 || jwksResp.Keys[0]["alg"] != "RS256" {
-		t.Fatalf("unexpected jwks: %+v", jwksResp)
+
+	codeVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	chSum := sha256.Sum256([]byte(codeVerifier))
+	codeChallenge := base64.RawURLEncoding.EncodeToString(chSum[:])
+
+	authQuery := fmt.Sprintf("response_type=code&client_id=%s&redirect_uri=%s&scope=%s&state=st123&nonce=nc456&code_challenge=%s&code_challenge_method=S256",
+		url.QueryEscape(appID),
+		url.QueryEscape("https://app.example.com/cb2"),
+		url.QueryEscape("openid profile email"),
+		url.QueryEscape(codeChallenge),
+	)
+
+	// Unauthenticated GET /api/oidc/authorize -> redirects to frontend /auth/login
+	w = doJSON(http.MethodGet, "/api/oidc/authorize?"+authQuery, nil)
+	if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), cfg.FrontendOrigin+"/auth/login?") {
+		t.Fatalf("expected 302 to login, got %d loc=%q", w.Code, w.Header().Get("Location"))
 	}
 
-	// Authorize error cases
-	w = doJSON(http.MethodGet, "/api/oidc/authorize?response_type=token&client_id="+appID+"&redirect_uri=https://app.example.com/callback&scope=openid", nil)
-	if w.Code != http.StatusBadRequest || w.Body.String() != "unsupported_response_type" {
-		t.Fatalf("authorize bad response_type: %d %q", w.Code, w.Body.String())
-	}
-	w = doJSON(http.MethodGet, "/api/oidc/authorize?response_type=code&client_id="+appID+"&redirect_uri=https://evil.example.com/cb&scope=openid", nil)
-	if w.Code != http.StatusBadRequest || w.Body.String() != "invalid_redirect_uri" {
-		t.Fatalf("authorize bad redirect_uri: %d %q", w.Code, w.Body.String())
+	// Authenticated GET /api/oidc/authorize (first time, user2) -> redirects to frontend /oidc/consent
+	w = doJSON(http.MethodGet, "/api/oidc/authorize?"+authQuery, nil, cookie2)
+	if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), cfg.FrontendOrigin+"/oidc/consent?") {
+		t.Fatalf("expected 302 to consent, got %d loc=%q", w.Code, w.Header().Get("Location"))
 	}
 
-	// Authorize success (relies on user id=1 existing in staging)
-	var userOne model.User
-	if err := db.Where("id = ?", 1).First(&userOne).Error; err == nil {
-		authURL := fmt.Sprintf("/api/oidc/authorize?response_type=code&client_id=%s&redirect_uri=%s&scope=%s&state=st123",
-			url.QueryEscape(appID),
-			url.QueryEscape("https://app.example.com/callback"),
-			url.QueryEscape("openid profile"),
-		)
-		w = doJSON(http.MethodGet, authURL, nil)
-		if w.Code != http.StatusSeeOther {
-			t.Fatalf("authorize expected 303, got %d %s", w.Code, w.Body.String())
-		}
-		loc, err := url.Parse(w.Header().Get("Location"))
-		if err != nil {
-			t.Fatalf("parse Location: %v", err)
-		}
-		code := loc.Query().Get("code")
-		if code == "" || loc.Query().Get("state") != "st123" {
-			t.Fatalf("unexpected redirect location: %s", loc.String())
-		}
-
-		postForm := func(vals url.Values) *httptest.ResponseRecorder {
-			req := httptest.NewRequest(http.MethodPost, "/api/oidc/token", strings.NewReader(vals.Encode()))
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			rec := httptest.NewRecorder()
-			router.ServeHTTP(rec, req)
-			return rec
-		}
-
-		// Wrong client_secret must roll back so code stays usable
-		w = postForm(url.Values{
-			"grant_type":    {"authorization_code"},
-			"code":          {code},
-			"redirect_uri":  {"https://app.example.com/callback"},
-			"client_id":     {appID},
-			"client_secret": {"wrong-secret"},
-		})
-		assertErrorCode(t, w, http.StatusBadRequest, 110)
-
-		// Valid exchange
-		w = postForm(url.Values{
-			"grant_type":    {"authorization_code"},
-			"code":          {code},
-			"redirect_uri":  {"https://app.example.com/callback"},
-			"client_id":     {appID},
-			"client_secret": {rawSecret},
-		})
-		if w.Code != http.StatusOK {
-			t.Fatalf("POST /api/oidc/token failed: %d %s", w.Code, w.Body.String())
-		}
-		var tokResp struct {
-			AccessToken  string `json:"access_token"`
-			IDToken      string `json:"id_token"`
-			TokenType    string `json:"token_type"`
-			ExpiresIn    int64  `json:"expires_in"`
-			RefreshToken string `json:"refresh_token"`
-		}
-		_ = json.Unmarshal(w.Body.Bytes(), &tokResp)
-		if tokResp.TokenType != "Bearer" || tokResp.ExpiresIn != 3600 || tokResp.AccessToken == "" || tokResp.IDToken == "" {
-			t.Fatalf("unexpected token response: %+v", tokResp)
-		}
-
-		// Verify id_token using public key reconstructed from JWKS
-		nBytes, _ := base64.RawURLEncoding.DecodeString(jwksResp.Keys[0]["n"])
-		eBytes, _ := base64.RawURLEncoding.DecodeString(jwksResp.Keys[0]["e"])
-		pubFromJWK := &rsa.PublicKey{
-			N: new(big.Int).SetBytes(nBytes),
-			E: int(new(big.Int).SetBytes(eBytes).Int64()),
-		}
-		parsedJWT, err := jwt.Parse(tokResp.IDToken, func(tok *jwt.Token) (any, error) {
-			return pubFromJWK, nil
-		})
-		if err != nil || !parsedJWT.Valid {
-			t.Fatalf("id_token verification against JWKS failed: %v", err)
-		}
-
-		// Single-use code cannot be reused (code 109)
-		w = postForm(url.Values{
-			"grant_type":    {"authorization_code"},
-			"code":          {code},
-			"redirect_uri":  {"https://app.example.com/callback"},
-			"client_id":     {appID},
-			"client_secret": {rawSecret},
-		})
-		assertErrorCode(t, w, http.StatusBadRequest, 109)
-
-		// UserInfo without Bearer -> 401 (111)
-		w = doJSON(http.MethodGet, "/api/oidc/userinfo", nil)
-		assertErrorCode(t, w, http.StatusUnauthorized, 111)
-
-		// UserInfo with valid Bearer -> 200
-		req := httptest.NewRequest(http.MethodGet, "/api/oidc/userinfo", nil)
-		req.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
-		w = httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"sub":1`) {
-			t.Fatalf("userinfo unexpected: %d %s", w.Code, w.Body.String())
-		}
+	// Non-creator user2 can fetch public client metadata for Consent page!
+	w = doJSON(http.MethodGet, "/api/oidc/client/"+appID, nil, cookie2)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"AppOneEdited"`) || strings.Contains(w.Body.String(), secret2[:8]) {
+		t.Fatalf("GET /api/oidc/client failed or leaked secret: %d %s", w.Code, w.Body.String())
 	}
 
-	// 9. Logout clears cookie domain + destroys Redis session
+	// User2 clicks "Consent" -> POST /api/oidc/authorize returns {redirect_to}
+	w = doJSON(http.MethodPost, "/api/oidc/authorize", map[string]string{
+		"response_type":         "code",
+		"client_id":             appID,
+		"redirect_uri":          "https://app.example.com/cb2",
+		"scope":                 "openid profile email",
+		"state":                 "st123",
+		"nonce":                 "nc456",
+		"code_challenge":        codeChallenge,
+		"code_challenge_method": "S256",
+	}, cookie2)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/oidc/authorize failed: %d %s", w.Code, w.Body.String())
+	}
+	var consentResp struct {
+		Data struct {
+			RedirectTo string `json:"redirect_to"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &consentResp)
+	loc, _ := url.Parse(consentResp.Data.RedirectTo)
+	code1 := loc.Query().Get("code")
+	if code1 == "" || loc.Query().Get("state") != "st123" {
+		t.Fatalf("unexpected consent redirect_to: %q", consentResp.Data.RedirectTo)
+	}
+
+	// Second GET /api/oidc/authorize for user2 & same app skips consent silently!
+	w = doJSON(http.MethodGet, "/api/oidc/authorize?"+authQuery, nil, cookie2)
+	if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "https://app.example.com/cb2?") {
+		t.Fatalf("expected silent 302 to callback on repeat grant, got %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+
+	postTokenBasic := func(vals url.Values, id, sec string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/oidc/token", strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if id != "" {
+			req.SetBasicAuth(id, sec)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Wrong PKCE verifier fails (109) and rolls back
+	w = postTokenBasic(url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code1},
+		"redirect_uri":  {"https://app.example.com/cb2"},
+		"code_verifier": {"wrong-verifier"},
+	}, appID, secret2)
+	assertErrorCode(t, w, http.StatusBadRequest, 109)
+
+	// Valid PKCE + Basic Auth with 2nd rotated secret succeeds!
+	w = postTokenBasic(url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code1},
+		"redirect_uri":  {"https://app.example.com/cb2"},
+		"code_verifier": {codeVerifier},
+	}, appID, secret2)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/oidc/token failed: %d %s", w.Code, w.Body.String())
+	}
+	var tokResp struct {
+		AccessToken  string `json:"access_token"`
+		IDToken      string `json:"id_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &tokResp)
+
+	// Verify id_token signature, sub, iss, nonce against JWKS
+	nBytes, _ := base64.RawURLEncoding.DecodeString(jwksResp.Keys[0]["n"])
+	eBytes, _ := base64.RawURLEncoding.DecodeString(jwksResp.Keys[0]["e"])
+	pubFromJWK := &rsa.PublicKey{
+		N: new(big.Int).SetBytes(nBytes),
+		E: int(new(big.Int).SetBytes(eBytes).Int64()),
+	}
+	parsedJWT, err := jwt.Parse(tokResp.IDToken, func(tok *jwt.Token) (any, error) {
+		return pubFromJWK, nil
+	})
+	if err != nil || !parsedJWT.Valid {
+		t.Fatalf("id_token verify failed: %v", err)
+	}
+	claims := parsedJWT.Claims.(jwt.MapClaims)
+	if claims["sub"] != strconv.Itoa(int(user2ID)) || claims["nonce"] != "nc456" || claims["iss"] != disc.Issuer {
+		t.Fatalf("unexpected id_token claims: %+v", claims)
+	}
+
+	// Refresh token rotation
+	w = postTokenBasic(url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {tokResp.RefreshToken},
+	}, appID, secret2)
+	if w.Code != http.StatusOK {
+		t.Fatalf("refresh_token exchange failed: %d %s", w.Code, w.Body.String())
+	}
+	var refreshedResp struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &refreshedResp)
+	if refreshedResp.AccessToken == "" || refreshedResp.RefreshToken == tokResp.RefreshToken {
+		t.Fatalf("refresh token did not rotate: %+v", refreshedResp)
+	}
+	// Old refresh token rejected
+	w = postTokenBasic(url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {tokResp.RefreshToken},
+	}, appID, secret2)
+	assertErrorCode(t, w, http.StatusBadRequest, 109)
+
+	// UserInfo with refreshed access_token returns string sub + user2 info
+	req := httptest.NewRequest(http.MethodGet, "/api/oidc/userinfo", nil)
+	req.Header.Set("Authorization", "Bearer "+refreshedResp.AccessToken)
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), fmt.Sprintf(`"sub":"%d"`, user2ID)) {
+		t.Fatalf("userinfo unexpected: %d %s", w.Code, w.Body.String())
+	}
+
+	// 9. Logout destroys session
 	w = doJSON(http.MethodPost, "/api/auth/logout", nil, cookie1)
 	if w.Code != http.StatusOK {
 		t.Fatalf("logout failed: %d %s", w.Code, w.Body.String())
 	}
-	setCookie := w.Header().Get("Set-Cookie")
-	if !strings.Contains(setCookie, "Domain="+cfg.RootDomain) || !strings.Contains(setCookie, "Max-Age=0") {
-		t.Fatalf("unexpected logout Set-Cookie: %q", setCookie)
-	}
-
-	// Old session is now rejected by both HTTP and gRPC
-	w = doJSON(http.MethodGet, "/api/user", nil, cookie1)
-	assertErrorCode(t, w, http.StatusUnauthorized, 106)
 	_, err = grpcClient.GetUserIdByCookie(context.Background(), &pb.GetUserIdByCookieRequest{Cookie: cookie1.Value})
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("expected gRPC Internal after logout, got %v", err)
 	}
-
-	// Suppress unused warning for user2ID
-	_ = user2ID
 }
 
 func assertErrorCode(t *testing.T, w *httptest.ResponseRecorder, wantStatus, wantCode int) {

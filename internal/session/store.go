@@ -131,3 +131,26 @@ func (st *Store) Destroy(ctx context.Context, cookieValue string) error {
 	}
 	return st.rdb.Del(ctx, id).Err()
 }
+
+func (st *Store) Update(ctx context.Context, cookieValue string, values map[string]any, ttl time.Duration) error {
+	id, err := IDFromCookieValue(cookieValue)
+	if err != nil {
+		return err
+	}
+	expiry := time.Now().UTC().Add(ttl)
+	sess := &Session{
+		ID:     id,
+		Expiry: &expiry,
+		Data:   make(map[string]string, len(values)),
+	}
+	for k, v := range values {
+		if err := sess.Set(k, v); err != nil {
+			return err
+		}
+	}
+	payload, err := json.Marshal(sess)
+	if err != nil {
+		return err
+	}
+	return st.rdb.Set(ctx, id, payload, ttl).Err()
+}

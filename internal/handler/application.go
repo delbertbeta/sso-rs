@@ -15,15 +15,36 @@ import (
 
 const naiveDateTimeLayout = "2006-01-02 15:04:05"
 
-type postApplicationParams struct {
-	Name         *string `json:"name"`
-	Description  *string `json:"description"`
-	HomepageURL  *string `json:"homepage_url"`
-	RedirectURIs *string `json:"redirect_uris"`
-	IconID       *string `json:"icon_id"`
+// redirectURIList accepts either a JSON string array (`["https://..."]`) or a single string (`"https://..."`).
+type redirectURIList []string
+
+func (r *redirectURIList) UnmarshalJSON(data []byte) error {
+	var arr []string
+	if err := json.Unmarshal(data, &arr); err == nil {
+		*r = arr
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		if single != "" {
+			*r = []string{single}
+		} else {
+			*r = nil
+		}
+		return nil
+	}
+	return errors.New("redirect_uris must be a string or array of strings")
 }
 
-func (p postApplicationParams) validate() *errx.AppError {
+type postApplicationParams struct {
+	Name         *string         `json:"name"`
+	Description  *string         `json:"description"`
+	HomepageURL  *string         `json:"homepage_url"`
+	RedirectURIs redirectURIList `json:"redirect_uris"`
+	IconID       *string         `json:"icon_id"`
+}
+
+func (p postApplicationParams) validate(requireIcon bool) *errx.AppError {
 	if p.Name == nil {
 		return errx.ValidationError("name: required")
 	}
@@ -46,11 +67,22 @@ func (p postApplicationParams) validate() *errx.AppError {
 	if p.HomepageURL == nil || !isValidURL(*p.HomepageURL) {
 		return errx.ValidationError("homepage_url: invalid url")
 	}
-	if p.RedirectURIs == nil || !isValidURL(*p.RedirectURIs) {
-		return errx.ValidationError("redirect_uris: invalid url")
+	if len(p.RedirectURIs) == 0 {
+		return errx.ValidationError("redirect_uris: required")
 	}
-	if p.IconID == nil || runeLen(*p.IconID) != 36 || hasControlChar(*p.IconID) || hasPaddingSpace(*p.IconID) {
-		return errx.ValidationError("icon_id: must be 36 valid characters")
+	for _, u := range p.RedirectURIs {
+		if !isValidURL(u) {
+			return errx.ValidationError("redirect_uris: invalid url")
+		}
+	}
+	if requireIcon {
+		if p.IconID == nil || runeLen(*p.IconID) != 36 || hasControlChar(*p.IconID) || hasPaddingSpace(*p.IconID) {
+			return errx.ValidationError("icon_id: must be 36 valid characters")
+		}
+	} else if p.IconID != nil && *p.IconID != "" {
+		if runeLen(*p.IconID) != 36 || hasControlChar(*p.IconID) || hasPaddingSpace(*p.IconID) {
+			return errx.ValidationError("icon_id: must be 36 valid characters")
+		}
 	}
 	return nil
 }
@@ -63,7 +95,7 @@ func (s *Server) PostApplication(c *gin.Context) {
 		errx.Fail(c, errx.JSONError(err))
 		return
 	}
-	if verr := params.validate(); verr != nil {
+	if verr := params.validate(true); verr != nil {
 		errx.Fail(c, verr)
 		return
 	}
@@ -83,8 +115,8 @@ func (s *Server) PostApplication(c *gin.Context) {
 		return
 	}
 
-	redirectURIsJSON, _ := json.Marshal([]string{*params.RedirectURIs})
-	grantTypesJSON, _ := json.Marshal([]string{"authorization_code"})
+	redirectURIsJSON, _ := json.Marshal([]string(params.RedirectURIs))
+	grantTypesJSON, _ := json.Marshal([]string{"authorization_code", "refresh_token"})
 	now := time.Now().UTC()
 
 	app := model.Application{
@@ -104,6 +136,66 @@ func (s *Server) PostApplication(c *gin.Context) {
 		return
 	}
 
+	errx.OK(c, gin.H{})
+}
+
+func (s *Server) PatchApplication(c *gin.Context) {
+	userID := currentUserID(c)
+	appID := c.Param("application_id")
+
+	var params postApplicationParams
+	if err := c.ShouldBindJSON(&params); err != nil {
+		errx.Fail(c, errx.JSONError(err))
+		return
+	}
+	if verr := params.validate(false); verr != nil {
+		errx.Fail(c, verr)
+		return
+	}
+
+	var app model.Application
+	err := s.DB.Where("id = ?", appID).First(&app).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		errx.Fail(c, errx.ErrNotFound)
+		return
+	}
+	if err != nil {
+		errx.Fail(c, errx.DatabaseError(err))
+		return
+	}
+	if app.CreatorID != userID {
+		errx.Fail(c, errx.ErrPermissionDenied)
+		return
+	}
+
+	redirectURIsJSON, _ := json.Marshal([]string(params.RedirectURIs))
+	updates := map[string]any{
+		"name":          *params.Name,
+		"homepage_url":  *params.HomepageURL,
+		"redirect_uris": string(redirectURIsJSON),
+		"updated_at":    time.Now().UTC(),
+	}
+	if params.Description != nil {
+		updates["description"] = *params.Description
+	}
+	if params.IconID != nil && *params.IconID != "" {
+		var icon model.Image
+		err := s.DB.Where("id = ?", *params.IconID).First(&icon).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) || (err == nil && (icon.Uploaded == nil || *icon.Uploaded != 1)) {
+			errx.Fail(c, errx.ErrImageNotFound)
+			return
+		}
+		if err != nil {
+			errx.Fail(c, errx.DatabaseError(err))
+			return
+		}
+		updates["icon_id"] = *params.IconID
+	}
+
+	if err := s.DB.Model(&app).Updates(updates).Error; err != nil {
+		errx.Fail(c, errx.DatabaseError(err))
+		return
+	}
 	errx.OK(c, gin.H{})
 }
 
@@ -193,6 +285,11 @@ func (s *Server) GetApplication(c *gin.Context) {
 		})
 	}
 
+	var redirectURIs []string
+	if err := json.Unmarshal([]byte(app.RedirectURIs), &redirectURIs); err != nil {
+		redirectURIs = []string{}
+	}
+
 	errx.OK(c, gin.H{
 		"application_secrets": secretItems,
 		"name":                app.Name,
@@ -200,7 +297,7 @@ func (s *Server) GetApplication(c *gin.Context) {
 		"id":                  app.ID,
 		"description":         app.Description,
 		"homepage_url":        app.HomepageURL,
-		"redirect_uris":       app.RedirectURIs,
+		"redirect_uris":       redirectURIs,
 		"grant_types":         app.GrantTypes,
 	})
 }

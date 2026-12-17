@@ -40,6 +40,11 @@ var (
 	ErrInvalidClient            = &AppError{HTTPStatus: http.StatusBadRequest, Code: 110, Message: "Invalid client"}
 	ErrInvalidToken             = &AppError{HTTPStatus: http.StatusUnauthorized, Code: 111, Message: "Invalid token"}
 	ErrUserRegistrationDisabled = &AppError{HTTPStatus: http.StatusForbidden, Code: 112, Message: "User registration is disabled"}
+	ErrInvalidMFAToken          = &AppError{HTTPStatus: http.StatusBadRequest, Code: 113, Message: "Invalid or expired 2FA token"}
+	ErrInvalidMFACode           = &AppError{HTTPStatus: http.StatusBadRequest, Code: 114, Message: "Invalid 2FA verification code"}
+	ErrMFAAlreadyEnabled        = &AppError{HTTPStatus: http.StatusBadRequest, Code: 115, Message: "2FA is already enabled"}
+	ErrMFANotEnabled            = &AppError{HTTPStatus: http.StatusBadRequest, Code: 116, Message: "2FA is not enabled"}
+	ErrPasskeyFailed            = &AppError{HTTPStatus: http.StatusBadRequest, Code: 117, Message: "Passkey verification failed"}
 	ErrPermissionDenied         = &AppError{HTTPStatus: http.StatusForbidden, Code: 403, Message: "Permission Denied"}
 )
 

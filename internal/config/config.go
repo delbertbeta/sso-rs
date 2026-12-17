@@ -36,7 +36,10 @@ type Config struct {
 	FrontendOrigin          string // trimmed of trailing '/' for CORS AllowOrigin
 	FrontendIssuer          string // with trailing '/' matching Rust url::Url::to_string()
 	FrontendSecure          bool
+	BackendOrigin           string // optional BACKEND_END_URL (trimmed of trailing '/')
 	RootDomain              string
+	WebAuthnRPID            string
+	WebAuthnRPOrigins       []string
 	BucketRegion            string
 	BucketName              string
 	BucketSecretID          string
@@ -123,6 +126,21 @@ func Load() (*Config, error) {
 
 	_, prod := os.LookupEnv("PROD")
 
+	backendOrigin := strings.TrimRight(strings.TrimSpace(os.Getenv("BACKEND_END_URL")), "/")
+	rpID := envOrDefault("WEBAUTHN_RP_ID", rootDomain)
+	rpOrigins := []string{origin}
+	if extra := strings.TrimSpace(os.Getenv("WEBAUTHN_RP_ORIGINS")); extra != "" {
+		rpOrigins = nil
+		for _, item := range strings.Split(extra, ",") {
+			if trimmed := strings.TrimRight(strings.TrimSpace(item), "/"); trimmed != "" {
+				rpOrigins = append(rpOrigins, trimmed)
+			}
+		}
+		if len(rpOrigins) == 0 {
+			rpOrigins = []string{origin}
+		}
+	}
+
 	return &Config{
 		DatabaseURL:             dbURL,
 		MySQLDSN:                mysqlDSN,
@@ -134,7 +152,10 @@ func Load() (*Config, error) {
 		FrontendOrigin:          origin,
 		FrontendIssuer:          issuer,
 		FrontendSecure:          frontendURL.Scheme == "https",
+		BackendOrigin:           backendOrigin,
 		RootDomain:              rootDomain,
+		WebAuthnRPID:            rpID,
+		WebAuthnRPOrigins:       rpOrigins,
 		BucketRegion:            bucketRegion,
 		BucketName:              bucketName,
 		BucketSecretID:          bucketSecretID,

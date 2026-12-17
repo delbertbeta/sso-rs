@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 
@@ -58,9 +59,19 @@ func main() {
 		os.Exit(1)
 	}
 
-	oidcKeys, err := crypto.NewOIDCKeys()
+	oidcKeys, err := crypto.LoadOrCreateOIDCKeys(db)
 	if err != nil {
 		slog.Error("init oidc keys failed", "err", err)
+		os.Exit(1)
+	}
+
+	wa, err := webauthn.New(&webauthn.Config{
+		RPDisplayName: cfg.RootDomain + " SSO",
+		RPID:          cfg.WebAuthnRPID,
+		RPOrigins:     cfg.WebAuthnRPOrigins,
+	})
+	if err != nil {
+		slog.Error("init webauthn failed", "err", err)
 		os.Exit(1)
 	}
 
@@ -70,6 +81,7 @@ func main() {
 		Sessions: sessions,
 		S3:       s3Store,
 		OIDCKeys: oidcKeys,
+		WebAuthn: wa,
 	})
 
 	httpSrv := &http.Server{

@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
+	"github.com/go-webauthn/webauthn/webauthn"
 	"gorm.io/gorm"
 
 	"github.com/delbertbeta/sso-rs/internal/config"
@@ -34,6 +35,7 @@ type Server struct {
 	Sessions *session.Store
 	S3       ObjectStore
 	OIDCKeys *crypto.OIDCKeys
+	WebAuthn *webauthn.WebAuthn
 }
 
 type sessionUser struct {
@@ -46,7 +48,7 @@ func NewRouter(s *Server) *gin.Engine {
 
 	r.Use(cors.New(cors.Config{
 		AllowOrigins:     []string{s.Cfg.FrontendOrigin},
-		AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPatch},
+		AllowMethods:     []string{http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodDelete},
 		AllowHeaders:     []string{"Authorization", "Accept", "Content-Type"},
 		AllowCredentials: true,
 	}))
@@ -55,17 +57,22 @@ func NewRouter(s *Server) *gin.Engine {
 		c.Data(http.StatusOK, "text/html; charset=utf-8", []byte("<h1>Hello, World!</h1>"))
 	})
 
-	// OIDC discovery & endpoints
+	// OIDC discovery & public endpoints
 	r.GET("/.well-known/jwks.json", s.JWKS)
 	r.GET("/.well-known/openid-configuration", s.OpenIDConfiguration)
 	r.GET("/api/oidc/authorize", s.OIDCAuthorize)
 	r.POST("/api/oidc/token", s.OIDCToken)
 	r.GET("/api/oidc/userinfo", s.OIDCUserInfo)
 
-	// Public auth & crypto endpoints
+	// Public auth, MFA step 2, passkey login & crypto endpoints
 	r.GET("/api/crypto/rsa", s.GetRSAKey)
 	r.POST("/api/auth/register", s.Register)
 	r.POST("/api/auth/login", s.Login)
+	r.POST("/api/auth/login/2fa/totp", s.LoginVerifyTOTP)
+	r.POST("/api/auth/login/2fa/passkey/begin", s.Login2FAPasskeyBegin)
+	r.POST("/api/auth/login/2fa/passkey/finish", s.Login2FAPasskeyFinish)
+	r.POST("/api/auth/passkey/login/begin", s.PasskeyLoginBegin)
+	r.POST("/api/auth/passkey/login/finish", s.PasskeyLoginFinish)
 	r.POST("/api/auth/logout", s.Logout)
 
 	// Session-authenticated endpoints
@@ -74,17 +81,49 @@ func NewRouter(s *Server) *gin.Engine {
 		authed.GET("/user", s.GetUser)
 		authed.PATCH("/user", s.PatchUser)
 
+		// MFA & Passkey management
+		authed.GET("/user/mfa", s.GetUserMFA)
+		authed.POST("/user/mfa/totp/setup", s.SetupTOTP)
+		authed.POST("/user/mfa/totp/confirm", s.ConfirmTOTP)
+		authed.POST("/user/mfa/totp/recovery-codes", s.RegenerateRecoveryCodes)
+		authed.DELETE("/user/mfa/totp", s.DisableTOTP)
+		authed.POST("/user/mfa/passkey/register/begin", s.BeginPasskeyRegister)
+		authed.POST("/user/mfa/passkey/register/finish", s.FinishPasskeyRegister)
+		authed.DELETE("/user/mfa/passkey/:id", s.DeletePasskey)
+
+		// OIDC consent confirmation & public client metadata
+		authed.GET("/oidc/client/:client_id", s.GetOIDCClient)
+		authed.POST("/oidc/authorize", s.OIDCAuthorizeConfirm)
+
 		authed.POST("/image", s.PostImage)
 		authed.PATCH("/image/:image_id", s.PatchImage)
 
 		authed.POST("/application", s.PostApplication)
 		authed.GET("/application", s.GetApplications)
 		authed.GET("/application/:application_id", s.GetApplication)
+		authed.PATCH("/application/:application_id", s.PatchApplication)
 		authed.GET("/application/:application_id/secrets", s.GetApplicationSecrets)
 		authed.POST("/application/:application_id/secrets", s.CreateApplicationSecret)
 	}
 
 	return r
+}
+
+func (s *Server) optionalSessionUserID(c *gin.Context) (int32, bool) {
+	ck, err := c.Request.Cookie(s.Cfg.SessionCookieKey)
+	if err != nil || ck.Value == "" {
+		return 0, false
+	}
+	sess, err := s.Sessions.Load(c.Request.Context(), ck.Value)
+	if err != nil || sess == nil {
+		return 0, false
+	}
+	var u sessionUser
+	ok, err := sess.Get("user", &u)
+	if err != nil || !ok {
+		return 0, false
+	}
+	return u.UserID, true
 }
 
 func (s *Server) requireSession() gin.HandlerFunc {

@@ -203,9 +203,36 @@ func (s *Server) Login(c *gin.Context) {
 		return
 	}
 
+	methods, err := s.userMFAMethods(user.ID)
+	if err != nil {
+		errx.Fail(c, errx.DatabaseError(err))
+		return
+	}
+	if len(methods) > 0 {
+		mfaToken, err := s.Sessions.Create(
+			c.Request.Context(),
+			map[string]any{mfaChallengeKey: mfaChallengeData{UserID: user.ID, Methods: methods}},
+			mfaChallengeTTL,
+		)
+		if err != nil {
+			errx.Fail(c, errx.UnexpectedError(err))
+			return
+		}
+		errx.OK(c, gin.H{
+			"requires_2fa": true,
+			"mfa_token":    mfaToken,
+			"methods":      methods,
+		})
+		return
+	}
+
+	s.issueLoginSession(c, user.ID)
+}
+
+func (s *Server) issueLoginSession(c *gin.Context, userID int32) {
 	token, err := s.Sessions.Create(
 		c.Request.Context(),
-		map[string]any{"user": sessionUser{UserID: user.ID}},
+		map[string]any{"user": sessionUser{UserID: userID}},
 		time.Duration(sessionExpiresSeconds)*time.Second,
 	)
 	if err != nil {
