@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"github.com/delbertbeta/sso-rs/internal/crypto"
 	"github.com/delbertbeta/sso-rs/internal/errx"
 	"github.com/delbertbeta/sso-rs/internal/model"
 )
@@ -132,6 +133,107 @@ func (s *Server) PatchUser(c *gin.Context) {
 	}
 
 	if err := s.DB.Model(&user).Updates(updates).Error; err != nil {
+		errx.Fail(c, errx.DatabaseError(err))
+		return
+	}
+
+	errx.OK(c, gin.H{"msg": "ok"})
+}
+
+type patchUserPasswordParams struct {
+	OldPassword *string `json:"old_password"`
+	NewPassword *string `json:"new_password"`
+	RSAToken    *string `json:"rsa_token"`
+}
+
+func (p patchUserPasswordParams) validate() *errx.AppError {
+	if p.OldPassword == nil || hasControlChar(*p.OldPassword) {
+		return errx.ValidationError("old_password: invalid")
+	}
+	if p.NewPassword == nil || hasControlChar(*p.NewPassword) {
+		return errx.ValidationError("new_password: invalid")
+	}
+	if p.RSAToken == nil || hasControlChar(*p.RSAToken) {
+		return errx.ValidationError("rsa_token: invalid")
+	}
+	return nil
+}
+
+func (s *Server) PatchUserPassword(c *gin.Context) {
+	userID := currentUserID(c)
+
+	var params patchUserPasswordParams
+	if err := c.ShouldBindJSON(&params); err != nil {
+		errx.Fail(c, errx.JSONError(err))
+		return
+	}
+	if verr := params.validate(); verr != nil {
+		errx.Fail(c, verr)
+		return
+	}
+
+	privKey, appErr := s.extractPrivateKey(c, *params.RSAToken)
+	if appErr != nil {
+		errx.Fail(c, appErr)
+		return
+	}
+
+	oldPassword, validUTF8, err := crypto.DecryptRSAContent(privKey, *params.OldPassword)
+	if err != nil {
+		errx.Fail(c, errx.RsaError(err))
+		return
+	}
+	if !validUTF8 {
+		errx.Fail(c, errx.ErrDecryptPasswordError)
+		return
+	}
+
+	newPassword, validUTF8, err := crypto.DecryptRSAContent(privKey, *params.NewPassword)
+	if err != nil {
+		errx.Fail(c, errx.RsaError(err))
+		return
+	}
+	if !validUTF8 {
+		errx.Fail(c, errx.ErrDecryptPasswordError)
+		return
+	}
+	if len(newPassword) != 64 {
+		errx.Fail(c, errx.ErrInvalidPasswordLength)
+		return
+	}
+
+	var user model.User
+	err = s.DB.Where("id = ?", userID).First(&user).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		errx.Fail(c, errx.ErrNotFound)
+		return
+	}
+	if err != nil {
+		errx.Fail(c, errx.DatabaseError(err))
+		return
+	}
+
+	ok, err := crypto.VerifyPassword(oldPassword, user.Salt, user.PasswordHash)
+	if err != nil {
+		errx.Fail(c, errx.PasswordError(err))
+		return
+	}
+	if !ok {
+		errx.Fail(c, errx.ErrInvalidPassword)
+		return
+	}
+
+	salt, hash, err := crypto.HashPassword(newPassword, "")
+	if err != nil {
+		errx.Fail(c, errx.PasswordError(err))
+		return
+	}
+
+	if err := s.DB.Model(&user).Updates(map[string]any{
+		"salt":          salt,
+		"password_hash": hash,
+		"updated_at":    time.Now().UTC(),
+	}).Error; err != nil {
 		errx.Fail(c, errx.DatabaseError(err))
 		return
 	}

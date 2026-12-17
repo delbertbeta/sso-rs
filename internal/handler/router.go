@@ -80,6 +80,7 @@ func NewRouter(s *Server) *gin.Engine {
 	{
 		authed.GET("/user", s.GetUser)
 		authed.PATCH("/user", s.PatchUser)
+		authed.PATCH("/user/password", s.PatchUserPassword)
 
 		// MFA & Passkey management
 		authed.GET("/user/mfa", s.GetUserMFA)

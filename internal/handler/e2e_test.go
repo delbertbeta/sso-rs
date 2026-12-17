@@ -341,6 +341,42 @@ func TestFullE2EAgainstStaging(t *testing.T) {
 		t.Fatalf("PATCH /api/user failed: %d %s", w.Code, w.Body.String())
 	}
 
+	// 5b. Change password for user2: wrong old password rejected, valid change updates credentials
+	newSha256Pass := strings.Repeat("b", 64)
+	w = doJSON(http.MethodPatch, "/api/user/password", map[string]string{
+		"old_password": encryptWithPEM(t, pubPEM, strings.Repeat("c", 64)),
+		"new_password": encryptWithPEM(t, pubPEM, newSha256Pass),
+		"rsa_token":    rsaToken,
+	}, cookie2)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":118`) {
+		t.Fatalf("PATCH /api/user/password with wrong old password unexpected: %d %s", w.Code, w.Body.String())
+	}
+	w = doJSON(http.MethodPatch, "/api/user/password", map[string]string{
+		"old_password": encryptWithPEM(t, pubPEM, sha256Pass),
+		"new_password": encryptWithPEM(t, pubPEM, newSha256Pass),
+		"rsa_token":    rsaToken,
+	}, cookie2)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/user/password failed: %d %s", w.Code, w.Body.String())
+	}
+	w = doJSON(http.MethodPost, "/api/auth/login", map[string]string{
+		"username":  user2Name,
+		"password":  encryptWithPEM(t, pubPEM, sha256Pass),
+		"rsa_token": rsaToken,
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected old password login to fail after change, got %d %s", w.Code, w.Body.String())
+	}
+	w = doJSON(http.MethodPost, "/api/auth/login", map[string]string{
+		"username":  user2Name,
+		"password":  encryptWithPEM(t, pubPEM, newSha256Pass),
+		"rsa_token": rsaToken,
+	})
+	if w.Code != http.StatusOK || len(w.Result().Cookies()) != 1 {
+		t.Fatalf("expected new password login to succeed, got %d %s", w.Code, w.Body.String())
+	}
+	redisCookiesToClean = append(redisCookiesToClean, w.Result().Cookies()[0].Value)
+
 	// 6. 2FA (TOTP + Recovery Codes) & Passkey challenge endpoints
 	w = doJSON(http.MethodGet, "/api/user/mfa", nil, cookie1)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"totp_enabled":false`) {

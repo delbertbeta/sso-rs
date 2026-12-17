@@ -45,6 +45,7 @@ var (
 	ErrMFAAlreadyEnabled        = &AppError{HTTPStatus: http.StatusBadRequest, Code: 115, Message: "2FA is already enabled"}
 	ErrMFANotEnabled            = &AppError{HTTPStatus: http.StatusBadRequest, Code: 116, Message: "2FA is not enabled"}
 	ErrPasskeyFailed            = &AppError{HTTPStatus: http.StatusBadRequest, Code: 117, Message: "Passkey verification failed"}
+	ErrInvalidPassword          = &AppError{HTTPStatus: http.StatusBadRequest, Code: 118, Message: "Current password is incorrect"}
 	ErrPermissionDenied         = &AppError{HTTPStatus: http.StatusForbidden, Code: 403, Message: "Permission Denied"}
 )
 
